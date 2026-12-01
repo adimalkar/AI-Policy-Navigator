@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import importlib
 import json
 import unittest
@@ -179,6 +180,277 @@ class TestPolicyActionHandler(unittest.TestCase):
         body = json.loads(response["response"]["responseBody"]["application/json"]["body"])
         self.assertTrue(body["compliant"])
         self.assertEqual(body["status"], "APPROVED")
+
+    def test_exception_expiration_enforced_with_iso_datetimes_and_dates(self):
+        self.handler.register_exception(
+            policy_type="DATA_RETENTION",
+            exception_id="EXC-EXP-ISO",
+            justification="Temporary migration window",
+            approved_by="Security Governance Lead",
+            expires_at="2026-06-01T12:00:00Z",
+        )
+        self.handler.register_exception(
+            policy_type="DATA_RETENTION",
+            exception_id="EXC-EXP-DATE",
+            justification="End-of-day waiver",
+            approved_by="Security Governance Lead",
+            expires_at="2026-06-01",
+        )
+
+        before_iso = datetime(2026, 6, 1, 11, 59, 59, tzinfo=timezone.utc)
+        at_iso = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+        end_of_date = datetime(2026, 6, 1, 23, 0, 0, tzinfo=timezone.utc)
+        after_date = datetime(2026, 6, 2, 0, 0, 0, tzinfo=timezone.utc)
+
+        res_valid = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False},
+            exception_id="EXC-EXP-ISO",
+            evaluation_time=before_iso,
+        )
+        self.assertTrue(res_valid["compliant"])
+        self.assertEqual(res_valid["status"], "APPROVED_WITH_EXCEPTION")
+        self.assertTrue(res_valid["has_exception"])
+
+        res_expired_iso = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False},
+            exception_id="EXC-EXP-ISO",
+            evaluation_time=at_iso,
+        )
+        self.assertFalse(res_expired_iso["compliant"])
+        self.assertEqual(res_expired_iso["status"], "REJECTED")
+        self.assertFalse(res_expired_iso["has_exception"])
+        self.assertIn("expired", res_expired_iso["exception_note"].lower())
+
+        # Date-only expiration stays valid through end of UTC day and expires the next day
+        res_date_valid = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False},
+            exception_id="EXC-EXP-DATE",
+            evaluation_time=end_of_date,
+        )
+        self.assertTrue(res_date_valid["compliant"])
+        self.assertTrue(res_date_valid["has_exception"])
+
+        res_date_expired = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False},
+            exception_id="EXC-EXP-DATE",
+            evaluation_time=after_date,
+        )
+        self.assertFalse(res_date_expired["compliant"])
+        self.assertFalse(res_date_expired["has_exception"])
+        self.assertIn("expired", res_date_expired["exception_note"].lower())
+
+    def test_exception_registration_validation_and_revocation(self):
+        with self.assertRaises(ValueError):
+            self.handler.register_exception(
+                policy_type="UNKNOWN_POLICY",
+                exception_id="EXC-BAD-1",
+                justification="Invalid policy",
+                approved_by="Lead",
+            )
+        with self.assertRaises(ValueError):
+            self.handler.register_exception(
+                policy_type="DATA_RETENTION",
+                exception_id="EXC-BAD-2",
+                justification="Bad timestamp",
+                approved_by="Lead",
+                expires_at="not-a-timestamp",
+            )
+        with self.assertRaises(ValueError):
+            self.handler.register_exception(
+                policy_type="DATA_RETENTION",
+                exception_id="   ",
+                justification="Missing ID",
+                approved_by="Lead",
+            )
+        with self.assertRaises(ValueError):
+            self.handler.revoke_exception("EXC-DOES-NOT-EXIST")
+
+        self.handler.register_exception(
+            policy_type=" data_retention ",
+            exception_id="EXC-REVOKE-1",
+            justification="Temporary waiver",
+            approved_by="CISO",
+        )
+        self.handler.revoke_exception("EXC-REVOKE-1", revoked_by="CISO", reason="Migration finished")
+        res = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False},
+            exception_id="EXC-REVOKE-1",
+        )
+        self.assertFalse(res["compliant"])
+        self.assertFalse(res["has_exception"])
+        self.assertIn("revoked", res["exception_note"].lower())
+
+    def test_exception_policy_mismatch_unknown_and_corrupted_timestamp_fail_closed(self):
+        self.handler.register_exception(
+            policy_type="DATA_RETENTION",
+            exception_id="EXC-DR-ONLY",
+            justification="Retention only",
+            approved_by="SecOps",
+        )
+
+        res_wrong_policy = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": False},
+            exception_id="EXC-DR-ONLY",
+        )
+        self.assertFalse(res_wrong_policy["compliant"])
+        self.assertFalse(res_wrong_policy["has_exception"])
+        self.assertIn("DATA_RETENTION", res_wrong_policy["exception_note"])
+
+        res_unknown = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": False},
+            exception_id="EXC-MISSING",
+        )
+        self.assertFalse(res_unknown["compliant"])
+        self.assertFalse(res_unknown["has_exception"])
+        self.assertIn("not found", res_unknown["exception_note"].lower())
+
+        # Corrupted in-memory expiration timestamp must fail closed
+        self.handler.active_exceptions["EXC-DR-ONLY"]["expires_at"] = "corrupted-date"
+        res_corrupt = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False},
+            exception_id="EXC-DR-ONLY",
+        )
+        self.assertFalse(res_corrupt["compliant"])
+        self.assertFalse(res_corrupt["has_exception"])
+        self.assertIn("invalid expiration", res_corrupt["exception_note"].lower())
+
+    def test_exception_scope_matching_and_bedrock_forwarding(self):
+        self.handler.register_exception(
+            policy_type="AI_MODEL_USAGE",
+            exception_id="EXC-AI-SANDBOX",
+            justification="Allow experimental model in non-prod sandbox only",
+            approved_by="AI Governance Board",
+            expires_at="2027-01-01T00:00:00Z",
+            scope={
+                "environment": ["dev", "sandbox"],
+                "model_id": "meta.llama3-70b-instruct-v1:0",
+                "pii_filtering_enabled": False,
+            },
+        )
+
+        # Matching scope in direct evaluation
+        res_match = self.handler.evaluate_compliance(
+            "AI_MODEL_USAGE",
+            {
+                "environment": "Sandbox",
+                "model_id": "meta.llama3-70b-instruct-v1:0",
+                "pii_filtering_enabled": False,
+            },
+            exception_id="EXC-AI-SANDBOX",
+            evaluation_time=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        )
+        self.assertTrue(res_match["compliant"])
+        self.assertEqual(res_match["status"], "APPROVED_WITH_EXCEPTION")
+        self.assertTrue(res_match["has_exception"])
+
+        # Scope mismatch (production environment) must reject
+        res_prod = self.handler.evaluate_compliance(
+            "AI_MODEL_USAGE",
+            {
+                "environment": "production",
+                "model_id": "meta.llama3-70b-instruct-v1:0",
+                "pii_filtering_enabled": False,
+            },
+            exception_id="EXC-AI-SANDBOX",
+            evaluation_time=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        )
+        self.assertFalse(res_prod["compliant"])
+        self.assertFalse(res_prod["has_exception"])
+        self.assertIn("scope mismatch", res_prod["exception_note"].lower())
+
+        # Missing required scope parameter must reject
+        res_missing_scope = self.handler.evaluate_compliance(
+            "AI_MODEL_USAGE",
+            {
+                "model_id": "meta.llama3-70b-instruct-v1:0",
+                "pii_filtering_enabled": False,
+            },
+            exception_id="EXC-AI-SANDBOX",
+            evaluation_time=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        )
+        self.assertFalse(res_missing_scope["compliant"])
+        self.assertFalse(res_missing_scope["has_exception"])
+        self.assertIn("missing required scope parameter", res_missing_scope["exception_note"].lower())
+
+        # End-to-end Bedrock event scope enforcement
+        self.handler.register_exception(
+            policy_type="INFRASTRUCTURE_SECURITY",
+            exception_id="EXC-S3-LEGACY",
+            justification="Legacy static site bucket pending CloudFront cutover",
+            approved_by="Cloud Security",
+            scope={"resource_id": "legacy-static-bucket", "allow_public_s3": True},
+        )
+        matching_event = {
+            "actionGroup": "PolicyActions",
+            "apiPath": "/evaluate",
+            "httpMethod": "POST",
+            "parameters": [
+                {"name": "policy_type", "type": "string", "value": "INFRASTRUCTURE_SECURITY"},
+                {"name": "resource_id", "type": "string", "value": "legacy-static-bucket"},
+                {"name": "allow_public_s3", "type": "boolean", "value": "true"},
+                {"name": "tls_version", "type": "number", "value": "1.2"},
+                {"name": "use_vpc_endpoint", "type": "boolean", "value": "true"},
+                {"name": "exception_id", "type": "string", "value": "EXC-S3-LEGACY"},
+            ],
+        }
+        matched_body = json.loads(
+            self.handler.handle_bedrock_event(matching_event)["response"]["responseBody"]["application/json"]["body"]
+        )
+        self.assertTrue(matched_body["compliant"])
+        self.assertEqual(matched_body["status"], "APPROVED_WITH_EXCEPTION")
+
+        mismatched_event = {
+            "actionGroup": "PolicyActions",
+            "apiPath": "/evaluate",
+            "httpMethod": "POST",
+            "parameters": [
+                {"name": "policy_type", "type": "string", "value": "INFRASTRUCTURE_SECURITY"},
+                {"name": "resource_id", "type": "string", "value": "customer-pii-bucket"},
+                {"name": "allow_public_s3", "type": "boolean", "value": "true"},
+                {"name": "tls_version", "type": "number", "value": "1.2"},
+                {"name": "use_vpc_endpoint", "type": "boolean", "value": "true"},
+                {"name": "exception_id", "type": "string", "value": "EXC-S3-LEGACY"},
+            ],
+        }
+        mismatched_body = json.loads(
+            self.handler.handle_bedrock_event(mismatched_event)["response"]["responseBody"]["application/json"]["body"]
+        )
+        self.assertFalse(mismatched_body["compliant"])
+        self.assertEqual(mismatched_body["status"], "REJECTED")
+        self.assertIn("scope mismatch", mismatched_body["exception_note"].lower())
+
+    def test_multi_policy_audit_respects_exception_expiration_and_unknown_domains(self):
+        self.handler.register_exception(
+            policy_type="DATA_RETENTION",
+            exception_id="EXC-AUDIT-EXP",
+            justification="Short-lived waiver",
+            approved_by="Security Lead",
+            expires_at="2026-05-01T00:00:00Z",
+        )
+        report = self.handler.evaluate_multi_policy_audit(
+            {
+                "DATA_RETENTION": {
+                    "retention_days": 365,
+                    "encrypted": False,
+                    "exception_id": "EXC-AUDIT-EXP",
+                },
+                "UNKNOWN_DOMAIN": None,
+            },
+            evaluation_time=datetime(2026, 5, 2, tzinfo=timezone.utc),
+        )
+        self.assertEqual(report["total_domains_audited"], 2)
+        self.assertEqual(report["compliant_domains"], 0)
+        self.assertEqual(report["overall_status"], "ACTION_REQUIRED")
+        self.assertFalse(report["domain_results"]["DATA_RETENTION"]["has_exception"])
+        self.assertEqual(report["total_violations"], 3)
 
 
 if __name__ == "__main__":
