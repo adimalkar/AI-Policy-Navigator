@@ -1,12 +1,15 @@
+from datetime import date, datetime, timezone
 import json
-from typing import Dict, Any, List, Optional
 import logging
+import re
+from typing import Dict, Any, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 _TRUE_STRINGS = {"true", "1", "yes", "on"}
 _FALSE_STRINGS = {"false", "0", "no", "off", ""}
+_DATE_ONLY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _coerce_bool(value: Any) -> bool:
@@ -99,6 +102,73 @@ def _parse_number_param(
         return None
 
 
+def _normalize_utc_datetime(dt: datetime) -> datetime:
+    """Normalize naive or offset-aware datetimes to UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_iso_datetime(value: str) -> datetime:
+    """Parse an ISO-8601 date or datetime string into an aware UTC datetime."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Timestamp must be a non-empty ISO-8601 string.")
+    stripped = value.strip()
+    if _DATE_ONLY_PATTERN.fullmatch(stripped):
+        parsed_date = date.fromisoformat(stripped)
+        return datetime(
+            parsed_date.year,
+            parsed_date.month,
+            parsed_date.day,
+            23,
+            59,
+            59,
+            999999,
+            tzinfo=timezone.utc,
+        )
+    normalized = f"{stripped[:-1]}+00:00" if stripped.endswith(("Z", "z")) else stripped
+    return _normalize_utc_datetime(datetime.fromisoformat(normalized))
+
+
+def _scope_values_match(actual: Any, expected: Any) -> bool:
+    """Compare an observed parameter value against a registered exception scope constraint."""
+    if isinstance(expected, bool):
+        if isinstance(actual, bool):
+            return actual is expected
+        if isinstance(actual, str):
+            try:
+                return _coerce_bool(actual) is expected
+            except ValueError:
+                return False
+        return False
+    if isinstance(expected, (int, float)):
+        if isinstance(actual, bool):
+            return False
+        try:
+            return _coerce_number(actual) == float(expected)
+        except ValueError:
+            return False
+    if isinstance(expected, str):
+        return isinstance(actual, str) and actual.strip().lower() == expected.strip().lower()
+    return actual == expected
+
+
+def _match_exception_scope(scope: Dict[str, Any], parameters: Dict[str, Any]) -> List[str]:
+    """Return mismatch descriptions for any exception scope constraint not satisfied by parameters."""
+    mismatches: List[str] = []
+    for key, expected in scope.items():
+        if key not in parameters or parameters[key] is None:
+            mismatches.append(f"missing required scope parameter '{key}'")
+            continue
+        actual = parameters[key]
+        if isinstance(expected, (list, tuple, set)):
+            if not any(_scope_values_match(actual, candidate) for candidate in expected):
+                mismatches.append(f"'{key}'={actual!r} not in allowed scope {list(expected)!r}")
+        elif not _scope_values_match(actual, expected):
+            mismatches.append(f"'{key}'={actual!r} does not match required {expected!r}")
+    return mismatches
+
+
 class PolicyActionHandler:
     """
     Core Lambda handler for Amazon Bedrock Agent Action Groups.
@@ -138,27 +208,130 @@ class PolicyActionHandler:
         exception_id: str,
         justification: str,
         approved_by: str,
-        expires_at: Optional[str] = None
+        expires_at: Optional[str] = None,
+        scope: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Registers an approved enterprise compliance exception/waiver.
+        Registers an approved enterprise compliance exception/waiver with optional
+        ISO-8601 expiration timestamp and parameter scope constraints.
         """
+        if not isinstance(policy_type, str) or not policy_type.strip():
+            raise ValueError("policy_type must be a non-empty string.")
+        policy_key = policy_type.strip().upper()
+        if policy_key not in self.policy_catalog:
+            raise ValueError(
+                f"Unknown policy category: {policy_type}. Valid categories: {list(self.policy_catalog.keys())}"
+            )
+
+        if not isinstance(exception_id, str) or not exception_id.strip():
+            raise ValueError("exception_id must be a non-empty string.")
+        if not isinstance(justification, str) or not justification.strip():
+            raise ValueError("justification must be a non-empty string.")
+        if not isinstance(approved_by, str) or not approved_by.strip():
+            raise ValueError("approved_by must be a non-empty string.")
+
+        normalized_expires_at: Optional[str] = None
+        if expires_at is not None:
+            _parse_iso_datetime(expires_at)
+            normalized_expires_at = expires_at.strip()
+
+        normalized_scope: Optional[Dict[str, Any]] = None
+        if scope is not None:
+            if not isinstance(scope, dict):
+                raise ValueError("scope must be a dictionary mapping parameter names to expected values.")
+            for key in scope:
+                if not isinstance(key, str) or not key.strip():
+                    raise ValueError("All scope keys must be non-empty strings.")
+            if scope:
+                normalized_scope = dict(scope)
+
+        exc_id = exception_id.strip()
         record = {
-            "policy_type": policy_type.upper(),
-            "exception_id": exception_id,
-            "justification": justification,
-            "approved_by": approved_by,
-            "expires_at": expires_at,
+            "policy_type": policy_key,
+            "exception_id": exc_id,
+            "justification": justification.strip(),
+            "approved_by": approved_by.strip(),
+            "expires_at": normalized_expires_at,
+            "scope": normalized_scope,
             "active": True
         }
-        self.active_exceptions[exception_id] = record
+        self.active_exceptions[exc_id] = record
         return record
+
+    def revoke_exception(
+        self,
+        exception_id: str,
+        revoked_by: Optional[str] = None,
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Deactivates a previously registered compliance exception."""
+        if not isinstance(exception_id, str) or not exception_id.strip():
+            raise ValueError("exception_id must be a non-empty string.")
+        exc_id = exception_id.strip()
+        if exc_id not in self.active_exceptions:
+            raise ValueError(f"Unknown exception_id: {exc_id}")
+
+        record = self.active_exceptions[exc_id]
+        record["active"] = False
+        record["revoked_at"] = datetime.now(timezone.utc).isoformat()
+        if isinstance(revoked_by, str) and revoked_by.strip():
+            record["revoked_by"] = revoked_by.strip()
+        if isinstance(reason, str) and reason.strip():
+            record["revocation_reason"] = reason.strip()
+        return record
+
+    def _evaluate_exception(
+        self,
+        exception_id: Optional[str],
+        policy_key: str,
+        parameters: Dict[str, Any],
+        evaluation_time: Optional[datetime] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """Validate whether a referenced exception is active, unexpired, and matches policy and scope."""
+        if exception_id is None or (isinstance(exception_id, str) and not exception_id.strip()):
+            return False, None
+
+        exc_id = exception_id.strip() if isinstance(exception_id, str) else str(exception_id)
+        if exc_id not in self.active_exceptions:
+            return False, f"Exception {exc_id} was not found."
+
+        exc = self.active_exceptions[exc_id]
+        if not exc.get("active", False):
+            return False, f"Exception {exc_id} is inactive or has been revoked."
+
+        if exc.get("policy_type") != policy_key:
+            return (
+                False,
+                f"Exception {exc_id} is scoped to {exc.get('policy_type')}, not {policy_key}.",
+            )
+
+        expires_at = exc.get("expires_at")
+        if expires_at is not None:
+            try:
+                expires_dt = _parse_iso_datetime(expires_at)
+            except ValueError:
+                return (
+                    False,
+                    f"Exception {exc_id} has invalid expiration timestamp ({expires_at!r}) and cannot be applied.",
+                )
+            now = _normalize_utc_datetime(evaluation_time) if evaluation_time is not None else datetime.now(timezone.utc)
+            if now >= expires_dt:
+                return False, f"Exception {exc_id} expired at {expires_at} and cannot be applied."
+
+        scope = exc.get("scope")
+        if scope:
+            mismatches = _match_exception_scope(scope, parameters)
+            if mismatches:
+                return False, f"Exception {exc_id} scope mismatch: {'; '.join(mismatches)}."
+
+        return True, f"Exception {exc_id} approved by {exc.get('approved_by')}: {exc.get('justification')}"
 
     def evaluate_compliance(
         self,
         policy_type: str,
         parameters: Dict[str, Any],
-        exception_id: Optional[str] = None
+        exception_id: Optional[str] = None,
+        evaluation_time: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """
         Validates whether provided configuration parameters adhere to organization standards.
@@ -177,56 +350,56 @@ class PolicyActionHandler:
                 "reason": f"Unknown policy category: {policy_type}. Valid categories: {list(self.policy_catalog.keys())}"
             }
 
+        params = parameters if isinstance(parameters, dict) else {}
         rules = self.policy_catalog[policy_key]
         violations = []
 
         if policy_key == "DATA_RETENTION":
-            retention_days = _parse_number_param(parameters, "retention_days", 0, violations, as_int=True)
+            retention_days = _parse_number_param(params, "retention_days", 0, violations, as_int=True)
             if retention_days is not None:
                 if retention_days < 0:
                     violations.append(f"Retention period ({retention_days} days) must be non-negative.")
                 elif retention_days > rules["max_days"]:
                     violations.append(f"Retention period ({retention_days} days) exceeds maximum allowed ({rules['max_days']} days).")
 
-            encrypted = _parse_bool_param(parameters, "encrypted", False, violations)
+            encrypted = _parse_bool_param(params, "encrypted", False, violations)
             if encrypted is False:
                 violations.append("Data encryption at rest is mandatory under enterprise retention policy.")
 
         elif policy_key == "ACCESS_CONTROL":
-            mfa_enabled = _parse_bool_param(parameters, "mfa_enabled", False, violations)
+            mfa_enabled = _parse_bool_param(params, "mfa_enabled", False, violations)
             if mfa_enabled is False:
                 violations.append("Multi-Factor Authentication (MFA) must be enabled.")
 
         elif policy_key == "AI_MODEL_USAGE":
             approved_models = ["anthropic.claude-3-sonnet-20240229-v1:0", "amazon.titan-text-express-v1"]
-            model_id = parameters.get("model_id", "")
+            model_id = params.get("model_id", "")
 
             if model_id not in approved_models:
                 violations.append(f"Model {model_id} is not on the enterprise approved list.")
-            pii_filtering = _parse_bool_param(parameters, "pii_filtering_enabled", False, violations)
+            pii_filtering = _parse_bool_param(params, "pii_filtering_enabled", False, violations)
             if pii_filtering is False:
                 violations.append("PII filtering guardrails must be enabled for all Generative AI usage.")
 
         elif policy_key == "INFRASTRUCTURE_SECURITY":
-            allow_public_s3 = _parse_bool_param(parameters, "allow_public_s3", True, violations)
+            allow_public_s3 = _parse_bool_param(params, "allow_public_s3", True, violations)
             if allow_public_s3 is True:
                 violations.append("Public S3 bucket access is strictly prohibited under infrastructure security policy.")
 
-            tls_version = _parse_number_param(parameters, "tls_version", 1.0, violations, as_int=False)
+            tls_version = _parse_number_param(params, "tls_version", 1.0, violations, as_int=False)
             if tls_version is not None and tls_version < rules["min_tls_version"]:
                 violations.append(f"TLS version ({tls_version}) does not meet minimum requirement ({rules['min_tls_version']}).")
 
-            use_vpc_endpoint = _parse_bool_param(parameters, "use_vpc_endpoint", False, violations)
+            use_vpc_endpoint = _parse_bool_param(params, "use_vpc_endpoint", False, violations)
             if rules["require_vpc_endpoints"] and use_vpc_endpoint is False:
                 violations.append("VPC endpoints are required for private internal AWS communications.")
 
-        has_active_exception = False
-        exception_note = None
-        if exception_id and exception_id in self.active_exceptions:
-            exc = self.active_exceptions[exception_id]
-            if exc.get("active") and exc.get("policy_type") == policy_key:
-                has_active_exception = True
-                exception_note = f"Exception {exception_id} approved by {exc.get('approved_by')}: {exc.get('justification')}"
+        has_active_exception, exception_note = self._evaluate_exception(
+            exception_id,
+            policy_key,
+            params,
+            evaluation_time=evaluation_time,
+        )
 
         is_compliant = len(violations) == 0 or has_active_exception
         status = "APPROVED_WITH_EXCEPTION" if (has_active_exception and len(violations) > 0) else ("APPROVED" if is_compliant else "REJECTED")
@@ -240,7 +413,11 @@ class PolicyActionHandler:
             "exception_note": exception_note
         }
 
-    def evaluate_multi_policy_audit(self, audit_request: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    def evaluate_multi_policy_audit(
+        self,
+        audit_request: Dict[str, Dict[str, Any]],
+        evaluation_time: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
         """
         Executes a comprehensive multi-policy compliance audit across all domains.
         Computes aggregate compliance index, maps violations, and synthesizes remediation roadmap.
@@ -251,8 +428,14 @@ class PolicyActionHandler:
         all_violations: List[Dict[str, Any]] = []
 
         for p_type, params in audit_request.items():
-            exc_id = params.get("exception_id")
-            res = self.evaluate_compliance(p_type, params, exception_id=exc_id)
+            safe_params = params if isinstance(params, dict) else {}
+            exc_id = safe_params.get("exception_id")
+            res = self.evaluate_compliance(
+                p_type,
+                safe_params,
+                exception_id=exc_id,
+                evaluation_time=evaluation_time,
+            )
             domain_results[p_type] = res
             if res.get("compliant", False):
                 compliant_count += 1
@@ -261,6 +444,12 @@ class PolicyActionHandler:
                     "policy": p_type,
                     "violation": v,
                     "severity": "CRITICAL" if ("prohibited" in v or "mandatory" in v or "MFA" in v) else "HIGH"
+                })
+            if "reason" in res and not res.get("violations"):
+                all_violations.append({
+                    "policy": p_type,
+                    "violation": res["reason"],
+                    "severity": "HIGH",
                 })
 
         compliance_score = round((compliant_count / total_policies) * 100.0, 1) if total_policies > 0 else 0.0
