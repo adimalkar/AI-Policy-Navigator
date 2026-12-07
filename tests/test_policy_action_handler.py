@@ -452,6 +452,236 @@ class TestPolicyActionHandler(unittest.TestCase):
         self.assertFalse(report["domain_results"]["DATA_RETENTION"]["has_exception"])
         self.assertEqual(report["total_violations"], 3)
 
+    def test_blank_boolean_strings_fail_closed(self):
+        # Empty string must not be coerced to False and bypass allow_public_s3
+        res_s3 = self.handler.evaluate_compliance(
+            "INFRASTRUCTURE_SECURITY",
+            {"allow_public_s3": "", "tls_version": 1.3, "use_vpc_endpoint": True},
+        )
+        self.assertFalse(res_s3["compliant"])
+        self.assertEqual(res_s3["status"], "REJECTED")
+        self.assertEqual(len(res_s3["violations"]), 1)
+        self.assertIn("allow_public_s3", res_s3["violations"][0])
+
+        # Bedrock event with blank boolean string also rejects
+        event = {
+            "actionGroup": "PolicyActions",
+            "apiPath": "/evaluate",
+            "httpMethod": "POST",
+            "parameters": [
+                {"name": "policy_type", "type": "string", "value": "INFRASTRUCTURE_SECURITY"},
+                {"name": "allow_public_s3", "type": "boolean", "value": ""},
+                {"name": "tls_version", "type": "number", "value": "1.3"},
+                {"name": "use_vpc_endpoint", "type": "boolean", "value": "true"},
+            ],
+        }
+        body = json.loads(
+            self.handler.handle_bedrock_event(event)["response"]["responseBody"]["application/json"]["body"]
+        )
+        self.assertFalse(body["compliant"])
+        self.assertEqual(body["status"], "REJECTED")
+
+    def test_catalog_rules_enforced_for_classification_session_timeout_and_least_privilege(self):
+        # DATA_RETENTION classification check
+        res_class_ok = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 30, "encrypted": True, "classification": " internal "},
+        )
+        self.assertTrue(res_class_ok["compliant"])
+        self.assertEqual(res_class_ok["status"], "APPROVED")
+
+        for bad_class in ("PUBLIC", "", None, 123):
+            res_class_bad = self.handler.evaluate_compliance(
+                "DATA_RETENTION",
+                {"retention_days": 30, "encrypted": True, "classification": bad_class},
+            )
+            self.assertFalse(res_class_bad["compliant"])
+            self.assertEqual(len(res_class_bad["violations"]), 1)
+            self.assertIn("classification", res_class_bad["violations"][0].lower())
+
+        # ACCESS_CONTROL session_timeout_minutes and least_privilege_enforced checks
+        res_ac_ok = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": True, "session_timeout_minutes": 15, "least_privilege_enforced": True},
+        )
+        self.assertTrue(res_ac_ok["compliant"])
+
+        for bad_timeout in (0, -5, 16, 120, "never", None):
+            res_timeout_bad = self.handler.evaluate_compliance(
+                "ACCESS_CONTROL",
+                {"mfa_enabled": True, "session_timeout_minutes": bad_timeout},
+            )
+            self.assertFalse(res_timeout_bad["compliant"])
+            self.assertEqual(len(res_timeout_bad["violations"]), 1)
+
+        res_lp_bad = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": True, "least_privilege_enforced": "false"},
+        )
+        self.assertFalse(res_lp_bad["compliant"])
+        self.assertEqual(len(res_lp_bad["violations"]), 1)
+        self.assertIn("least privilege", res_lp_bad["violations"][0].lower())
+
+        # AI_MODEL_USAGE trims whitespace on valid model_id and rejects non-strings
+        res_ai_ok = self.handler.evaluate_compliance(
+            "AI_MODEL_USAGE",
+            {"model_id": " anthropic.claude-3-sonnet-20240229-v1:0 ", "pii_filtering_enabled": True},
+        )
+        self.assertTrue(res_ai_ok["compliant"])
+
+        res_ai_bad = self.handler.evaluate_compliance(
+            "AI_MODEL_USAGE",
+            {"model_id": ["anthropic.claude-3-sonnet-20240229-v1:0"], "pii_filtering_enabled": True},
+        )
+        self.assertFalse(res_ai_bad["compliant"])
+
+    def test_exception_scope_key_normalization_and_symmetric_coerced_matching(self):
+        with self.assertRaises(ValueError):
+            self.handler.register_exception(
+                policy_type="DATA_RETENTION",
+                exception_id="EXC-DUP-SCOPE",
+                justification="Duplicate keys after strip",
+                approved_by="SecOps",
+                scope={"env": "dev", " env ": "prod"},
+            )
+
+        # Stringified scope values match Bedrock-coerced bool/float parameters
+        self.handler.register_exception(
+            policy_type="INFRASTRUCTURE_SECURITY",
+            exception_id="EXC-STR-SCOPE",
+            justification="Legacy endpoint migration",
+            approved_by="Cloud Security",
+            scope={" environment ": "sandbox", "allow_public_s3": "true", "tls_version": "1.1"},
+        )
+        event = {
+            "actionGroup": "PolicyActions",
+            "apiPath": "/evaluate",
+            "httpMethod": "POST",
+            "parameters": [
+                {"name": "policy_type", "type": "string", "value": "INFRASTRUCTURE_SECURITY"},
+                {"name": "environment", "type": "string", "value": "Sandbox"},
+                {"name": "allow_public_s3", "type": "boolean", "value": "true"},
+                {"name": "tls_version", "type": "number", "value": "1.1"},
+                {"name": "use_vpc_endpoint", "type": "boolean", "value": "true"},
+                {"name": "exception_id", "type": "string", "value": "EXC-STR-SCOPE"},
+            ],
+        }
+        body = json.loads(
+            self.handler.handle_bedrock_event(event)["response"]["responseBody"]["application/json"]["body"]
+        )
+        self.assertTrue(body["compliant"])
+        self.assertEqual(body["status"], "APPROVED_WITH_EXCEPTION")
+
+        # Numeric string "1" in scope must not falsely match boolean True
+        self.handler.register_exception(
+            policy_type="ACCESS_CONTROL",
+            exception_id="EXC-BOOL-STRICT",
+            justification="Strict type check",
+            approved_by="SecOps",
+            scope={"tier": "1"},
+        )
+        res_strict = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": False, "tier": True},
+            exception_id="EXC-BOOL-STRICT",
+        )
+        self.assertFalse(res_strict["compliant"])
+        self.assertFalse(res_strict["has_exception"])
+
+    def test_multi_policy_audit_empty_duplicates_and_waived_exceptions(self):
+        # Empty audit must NOT report COMPLIANT
+        empty_report = self.handler.evaluate_multi_policy_audit({})
+        self.assertEqual(empty_report["total_domains_audited"], 0)
+        self.assertEqual(empty_report["compliance_score_pct"], 0.0)
+        self.assertEqual(empty_report["overall_status"], "ACTION_REQUIRED")
+
+        with self.assertRaises(ValueError):
+            self.handler.evaluate_multi_policy_audit(None)  # type: ignore[arg-type]
+
+        with self.assertRaises(ValueError):
+            self.handler.evaluate_multi_policy_audit(
+                {
+                    "data_retention": {"retention_days": 30, "encrypted": True},
+                    "DATA_RETENTION": {"retention_days": 30, "encrypted": True},
+                }
+            )
+
+        # Active exception should move waived violations out of remediation_items
+        self.handler.register_exception(
+            policy_type="DATA_RETENTION",
+            exception_id="EXC-WAIVED-1",
+            justification="Approved migration window",
+            approved_by="CISO",
+        )
+        report = self.handler.evaluate_multi_policy_audit(
+            {
+                "DATA_RETENTION": {
+                    "retention_days": 180,
+                    "encrypted": False,
+                    "exception_id": "EXC-WAIVED-1",
+                },
+                "ACCESS_CONTROL": {"mfa_enabled": True},
+            }
+        )
+        self.assertEqual(report["overall_status"], "COMPLIANT")
+        self.assertEqual(report["compliance_score_pct"], 100.0)
+        self.assertEqual(report["total_violations"], 0)
+        self.assertEqual(report["remediation_items"], [])
+        self.assertEqual(report["waived_violations"], 2)
+        self.assertEqual(len(report["waived_items"]), 2)
+
+    def test_bedrock_event_malformed_payloads_and_explicit_blank_policy_type(self):
+        # Non-dict event returns 400 cleanly
+        resp_non_dict = self.handler.handle_bedrock_event(None)  # type: ignore[arg-type]
+        self.assertEqual(resp_non_dict["response"]["httpStatusCode"], 400)
+        body_non_dict = json.loads(resp_non_dict["response"]["responseBody"]["application/json"]["body"])
+        self.assertFalse(body_non_dict["compliant"])
+        self.assertIn("Malformed Bedrock event", body_non_dict["reason"])
+
+        # Malformed parameters / requestBody shapes return 400 cleanly
+        for bad_event in (
+            {"parameters": "not-a-list"},
+            {"requestBody": "not-an-object"},
+            {"requestBody": {"content": "not-an-object"}},
+            {"requestBody": {"content": {"application/json": "not-an-object"}}},
+            {"requestBody": {"content": {"application/json": {"properties": "not-a-list"}}}},
+        ):
+            resp = self.handler.handle_bedrock_event(bad_event)
+            self.assertEqual(resp["response"]["httpStatusCode"], 400)
+            body = json.loads(resp["response"]["responseBody"]["application/json"]["body"])
+            self.assertIn("Malformed Bedrock event", body["reason"])
+
+        # Explicit empty policy_type must return 400 instead of silently defaulting to DATA_RETENTION
+        explicit_blank_event = {
+            "actionGroup": "PolicyActions",
+            "apiPath": "/evaluate",
+            "httpMethod": "POST",
+            "parameters": [
+                {"name": "policy_type", "type": "string", "value": "   "},
+                {"name": "retention_days", "type": "integer", "value": "30"},
+                {"name": "encrypted", "type": "boolean", "value": "true"},
+            ],
+        }
+        resp_blank = self.handler.handle_bedrock_event(explicit_blank_event)
+        self.assertEqual(resp_blank["response"]["httpStatusCode"], 400)
+
+        # Omitted policy_type still defaults to DATA_RETENTION, and whitespace in param name is trimmed
+        omitted_event = {
+            "actionGroup": "PolicyActions",
+            "apiPath": "/evaluate",
+            "httpMethod": "POST",
+            "parameters": [
+                {"name": " retention_days ", "type": "integer", "value": "30"},
+                {"name": "encrypted", "type": "boolean", "value": "true"},
+                {"name": "   ", "type": "string", "value": "ignored"},
+                {"name": 123, "type": "string", "value": "ignored"},
+            ],
+        }
+        resp_omitted = self.handler.handle_bedrock_event(omitted_event)
+        self.assertEqual(resp_omitted["response"]["httpStatusCode"], 200)
+        body_omitted = json.loads(resp_omitted["response"]["responseBody"]["application/json"]["body"])
+        self.assertTrue(body_omitted["compliant"])
+
 
 if __name__ == "__main__":
     unittest.main()
