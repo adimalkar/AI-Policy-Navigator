@@ -8,7 +8,7 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 _TRUE_STRINGS = {"true", "1", "yes", "on"}
-_FALSE_STRINGS = {"false", "0", "no", "off", ""}
+_FALSE_STRINGS = {"false", "0", "no", "off"}
 _DATE_ONLY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -149,6 +149,16 @@ def _scope_values_match(actual: Any, expected: Any) -> bool:
         except ValueError:
             return False
     if isinstance(expected, str):
+        if isinstance(actual, bool):
+            normalized_expected = expected.strip().lower()
+            if normalized_expected in {"true", "false"}:
+                return _coerce_bool(normalized_expected) is actual
+            return False
+        if isinstance(actual, (int, float)):
+            try:
+                return _coerce_number(expected) == float(actual)
+            except ValueError:
+                return False
         return isinstance(actual, str) and actual.strip().lower() == expected.strip().lower()
     return actual == expected
 
@@ -167,6 +177,54 @@ def _match_exception_scope(scope: Dict[str, Any], parameters: Dict[str, Any]) ->
         elif not _scope_values_match(actual, expected):
             mismatches.append(f"'{key}'={actual!r} does not match required {expected!r}")
     return mismatches
+
+
+def _extract_request_body_properties(event: Dict[str, Any]) -> List[Any]:
+    """Validate and extract requestBody.content['application/json'].properties from a Bedrock event."""
+    cursor: Any = event.get("requestBody")
+    if cursor is None:
+        return []
+    path = "requestBody"
+    if not isinstance(cursor, dict):
+        raise ValueError(f"Malformed Bedrock event: '{path}' must be an object.")
+
+    for key in ("content", "application/json"):
+        path = f"{path}.{key}"
+        cursor = cursor.get(key)
+        if cursor is None:
+            return []
+        if not isinstance(cursor, dict):
+            raise ValueError(f"Malformed Bedrock event: '{path}' must be an object.")
+
+    properties = cursor.get("properties")
+    if properties is None:
+        return []
+    if not isinstance(properties, list):
+        raise ValueError(f"Malformed Bedrock event: '{path}.properties' must be a list.")
+    return properties
+
+
+def _extract_bedrock_parameters(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract and coerce Bedrock Agent action parameters and JSON requestBody properties."""
+    raw_parameters = event.get("parameters")
+    if raw_parameters is None:
+        parameters: List[Any] = []
+    elif isinstance(raw_parameters, list):
+        parameters = raw_parameters
+    else:
+        raise ValueError("Malformed Bedrock event: 'parameters' must be a list.")
+
+    request_body = _extract_request_body_properties(event)
+
+    param_dict: Dict[str, Any] = {}
+    for item in [*parameters, *request_body]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        param_dict[name.strip()] = _coerce_bedrock_value(item.get("value"), item.get("type"))
+    return param_dict
 
 
 class PolicyActionHandler:
@@ -239,11 +297,16 @@ class PolicyActionHandler:
         if scope is not None:
             if not isinstance(scope, dict):
                 raise ValueError("scope must be a dictionary mapping parameter names to expected values.")
-            for key in scope:
+            cleaned_scope: Dict[str, Any] = {}
+            for key, val in scope.items():
                 if not isinstance(key, str) or not key.strip():
                     raise ValueError("All scope keys must be non-empty strings.")
-            if scope:
-                normalized_scope = dict(scope)
+                cleaned_key = key.strip()
+                if cleaned_key in cleaned_scope:
+                    raise ValueError(f"Duplicate scope key after normalization: {cleaned_key!r}.")
+                cleaned_scope[cleaned_key] = val
+            if cleaned_scope:
+                normalized_scope = cleaned_scope
 
         exc_id = exception_id.strip()
         record = {
@@ -363,27 +426,59 @@ class PolicyActionHandler:
                     violations.append(f"Retention period ({retention_days} days) exceeds maximum allowed ({rules['max_days']} days).")
 
             encrypted = _parse_bool_param(params, "encrypted", False, violations)
-            if encrypted is False:
+            if rules.get("encryption_required", True) and encrypted is False:
                 violations.append("Data encryption at rest is mandatory under enterprise retention policy.")
+
+            if "classification" in params:
+                raw_classification = params["classification"]
+                allowed_classifications = rules.get("classification", [])
+                if not isinstance(raw_classification, str) or not raw_classification.strip():
+                    violations.append(
+                        f"Data classification ({raw_classification!r}) must be one of {allowed_classifications}."
+                    )
+                elif raw_classification.strip().upper() not in allowed_classifications:
+                    violations.append(
+                        f"Data classification ({raw_classification!r}) is not in allowed levels {allowed_classifications}."
+                    )
 
         elif policy_key == "ACCESS_CONTROL":
             mfa_enabled = _parse_bool_param(params, "mfa_enabled", False, violations)
-            if mfa_enabled is False:
+            if rules.get("mfa_mandatory", True) and mfa_enabled is False:
                 violations.append("Multi-Factor Authentication (MFA) must be enabled.")
+
+            if "session_timeout_minutes" in params:
+                timeout_minutes = _parse_number_param(
+                    params, "session_timeout_minutes", rules["session_timeout_minutes"], violations, as_int=False
+                )
+                if timeout_minutes is not None:
+                    if timeout_minutes <= 0:
+                        violations.append(
+                            f"Session timeout ({timeout_minutes} minutes) must be greater than zero."
+                        )
+                    elif timeout_minutes > rules["session_timeout_minutes"]:
+                        violations.append(
+                            f"Session timeout ({timeout_minutes} minutes) exceeds maximum allowed ({rules['session_timeout_minutes']} minutes)."
+                        )
+
+            if "least_privilege_enforced" in params:
+                least_privilege = _parse_bool_param(params, "least_privilege_enforced", True, violations)
+                if rules.get("least_privilege_enforced", True) and least_privilege is False:
+                    violations.append("Least privilege access control must be enforced.")
 
         elif policy_key == "AI_MODEL_USAGE":
             approved_models = ["anthropic.claude-3-sonnet-20240229-v1:0", "amazon.titan-text-express-v1"]
-            model_id = params.get("model_id", "")
+            raw_model_id = params.get("model_id", "")
+            model_id = raw_model_id.strip() if isinstance(raw_model_id, str) else raw_model_id
 
-            if model_id not in approved_models:
-                violations.append(f"Model {model_id} is not on the enterprise approved list.")
+            if not isinstance(model_id, str) or model_id not in approved_models:
+                violations.append(f"Model {raw_model_id} is not on the enterprise approved list.")
             pii_filtering = _parse_bool_param(params, "pii_filtering_enabled", False, violations)
-            if pii_filtering is False:
+            if rules.get("require_pii_filtering", True) and pii_filtering is False:
                 violations.append("PII filtering guardrails must be enabled for all Generative AI usage.")
 
         elif policy_key == "INFRASTRUCTURE_SECURITY":
             allow_public_s3 = _parse_bool_param(params, "allow_public_s3", True, violations)
-            if allow_public_s3 is True:
+            if not rules.get("allow_public_s3", False) and allow_public_s3 is True:
                 violations.append("Public S3 bucket access is strictly prohibited under infrastructure security policy.")
 
             tls_version = _parse_number_param(params, "tls_version", 1.0, violations, as_int=False)
@@ -422,10 +517,25 @@ class PolicyActionHandler:
         Executes a comprehensive multi-policy compliance audit across all domains.
         Computes aggregate compliance index, maps violations, and synthesizes remediation roadmap.
         """
+        if not isinstance(audit_request, dict):
+            raise ValueError("audit_request must be a dictionary mapping policy types to parameter dictionaries.")
+
+        seen_policies: Dict[str, Any] = {}
+        for p_type in audit_request:
+            if isinstance(p_type, str) and p_type.strip():
+                canonical = p_type.strip().upper()
+                if canonical in self.policy_catalog:
+                    if canonical in seen_policies:
+                        raise ValueError(
+                            f"Duplicate policy domain in audit_request: {p_type!r} conflicts with {seen_policies[canonical]!r}."
+                        )
+                    seen_policies[canonical] = p_type
+
         domain_results: Dict[str, Any] = {}
         total_policies = len(audit_request)
         compliant_count = 0
         all_violations: List[Dict[str, Any]] = []
+        waived_violations: List[Dict[str, Any]] = []
 
         for p_type, params in audit_request.items():
             safe_params = params if isinstance(params, dict) else {}
@@ -437,14 +547,20 @@ class PolicyActionHandler:
                 evaluation_time=evaluation_time,
             )
             domain_results[p_type] = res
-            if res.get("compliant", False):
+            is_compliant = res.get("compliant", False)
+            if is_compliant:
                 compliant_count += 1
             for v in res.get("violations", []):
-                all_violations.append({
+                item = {
                     "policy": p_type,
                     "violation": v,
-                    "severity": "CRITICAL" if ("prohibited" in v or "mandatory" in v or "MFA" in v) else "HIGH"
-                })
+                    "severity": "CRITICAL" if ("prohibited" in v or "mandatory" in v or "MFA" in v) else "HIGH",
+                }
+                if is_compliant and res.get("has_exception"):
+                    item["exception_note"] = res.get("exception_note")
+                    waived_violations.append(item)
+                else:
+                    all_violations.append(item)
             if "reason" in res and not res.get("violations"):
                 all_violations.append({
                     "policy": p_type,
@@ -453,66 +569,84 @@ class PolicyActionHandler:
                 })
 
         compliance_score = round((compliant_count / total_policies) * 100.0, 1) if total_policies > 0 else 0.0
+        overall_status = (
+            "COMPLIANT"
+            if (total_policies > 0 and compliant_count == total_policies)
+            else "ACTION_REQUIRED"
+        )
 
         return {
             "total_domains_audited": total_policies,
             "compliant_domains": compliant_count,
             "compliance_score_pct": compliance_score,
-            "overall_status": "COMPLIANT" if compliant_count == total_policies else "ACTION_REQUIRED",
+            "overall_status": overall_status,
             "domain_results": domain_results,
             "total_violations": len(all_violations),
-            "remediation_items": all_violations
+            "remediation_items": all_violations,
+            "waived_violations": len(waived_violations),
+            "waived_items": waived_violations,
+        }
+
+    def _format_bedrock_response(
+        self,
+        action_group: str,
+        api_path: str,
+        http_method: str,
+        status_code: int,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Format a standardized Amazon Bedrock Agent Action Group response envelope."""
+        return {
+            "messageVersion": "1.0",
+            "response": {
+                "actionGroup": action_group,
+                "apiPath": api_path,
+                "httpMethod": http_method,
+                "httpStatusCode": status_code,
+                "responseBody": {
+                    "application/json": {
+                        "body": json.dumps(payload)
+                    }
+                },
+            },
         }
 
     def handle_bedrock_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
         """
         Entry point to parse Amazon Bedrock Agent OpenAPI action invocation event.
         """
-        logger.info(f"Received Bedrock Agent Event: {json.dumps(event)}")
+        logger.info(f"Received Bedrock Agent Event: {json.dumps(event, default=str)}")
 
-        action_group = event.get("actionGroup", "")
-        api_path = event.get("apiPath", "")
-        http_method = event.get("httpMethod", "POST")
-        parameters = event.get("parameters") or []
-        request_body = (
-            ((event.get("requestBody") or {}).get("content") or {})
-            .get("application/json") or {}
-        ).get("properties") or []
+        if not isinstance(event, dict):
+            return self._format_bedrock_response(
+                "",
+                "",
+                "POST",
+                400,
+                {"compliant": False, "reason": "Malformed Bedrock event: event must be a JSON object."},
+            )
 
-        # Parse parameter list and body properties into key-value map with OpenAPI type coercion
-        param_dict: Dict[str, Any] = {}
-        for item in [*parameters, *request_body]:
-            if not isinstance(item, dict):
-                continue
-            name = item.get("name")
-            if not name:
-                continue
-            param_dict[name] = _coerce_bedrock_value(item.get("value"), item.get("type"))
+        action_group = event.get("actionGroup") or ""
+        api_path = event.get("apiPath") or ""
+        http_method = event.get("httpMethod") or "POST"
 
-        policy_type = param_dict.get("policy_type") or "DATA_RETENTION"
+        try:
+            param_dict = _extract_bedrock_parameters(event)
+        except ValueError as exc:
+            return self._format_bedrock_response(
+                action_group,
+                api_path,
+                http_method,
+                400,
+                {"compliant": False, "reason": str(exc)},
+            )
+
+        policy_type = param_dict["policy_type"] if "policy_type" in param_dict else "DATA_RETENTION"
         exception_id = param_dict.get("exception_id")
         result = self.evaluate_compliance(policy_type, param_dict, exception_id=exception_id)
         status_code = 400 if "reason" in result else 200
 
-        # Standard Bedrock Agent action group response format
-        response_body = {
-            "application/json": {
-                "body": json.dumps(result)
-            }
-        }
-
-        action_response = {
-            "actionGroup": action_group,
-            "apiPath": api_path,
-            "httpMethod": http_method,
-            "httpStatusCode": status_code,
-            "responseBody": response_body
-        }
-
-        return {
-            "messageVersion": "1.0",
-            "response": action_response
-        }
+        return self._format_bedrock_response(action_group, api_path, http_method, status_code, result)
 
 
 # Global handler instance
