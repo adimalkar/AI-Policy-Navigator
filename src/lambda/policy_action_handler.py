@@ -9,6 +9,11 @@ logger.setLevel(logging.INFO)
 
 _TRUE_STRINGS = {"true", "1", "yes", "on"}
 _FALSE_STRINGS = {"false", "0", "no", "off"}
+_SCOPE_BOOL_WORDS = (_TRUE_STRINGS - {"1"}) | (_FALSE_STRINGS - {"0"})
+_DEFAULT_APPROVED_MODELS = (
+    "anthropic.claude-3-sonnet-20240229-v1:0",
+    "amazon.titan-text-express-v1",
+)
 _DATE_ONLY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -151,7 +156,7 @@ def _scope_values_match(actual: Any, expected: Any) -> bool:
     if isinstance(expected, str):
         if isinstance(actual, bool):
             normalized_expected = expected.strip().lower()
-            if normalized_expected in {"true", "false"}:
+            if normalized_expected in _SCOPE_BOOL_WORDS:
                 return _coerce_bool(normalized_expected) is actual
             return False
         if isinstance(actual, (int, float)):
@@ -296,7 +301,15 @@ class PolicyActionHandler:
         normalized_scope: Optional[Dict[str, Any]] = None
         if scope is not None:
             if not isinstance(scope, dict):
-                raise ValueError("scope must be a dictionary mapping parameter names to expected values.")
+                raise ValueError(
+                    "scope must be a dictionary mapping parameter names "
+                    "to expected values."
+                )
+            if not scope:
+                raise ValueError(
+                    "scope must not be empty when provided; "
+                    "pass scope=None for an unscoped exception."
+                )
             cleaned_scope: Dict[str, Any] = {}
             for key, val in scope.items():
                 if not isinstance(key, str) or not key.strip():
@@ -305,8 +318,7 @@ class PolicyActionHandler:
                 if cleaned_key in cleaned_scope:
                     raise ValueError(f"Duplicate scope key after normalization: {cleaned_key!r}.")
                 cleaned_scope[cleaned_key] = val
-            if cleaned_scope:
-                normalized_scope = cleaned_scope
+            normalized_scope = cleaned_scope
 
         exc_id = exception_id.strip()
         record = {
@@ -415,7 +427,7 @@ class PolicyActionHandler:
 
         params = parameters if isinstance(parameters, dict) else {}
         rules = self.policy_catalog[policy_key]
-        violations = []
+        violations: List[str] = []
 
         if policy_key == "DATA_RETENTION":
             retention_days = _parse_number_param(params, "retention_days", 0, violations, as_int=True)
@@ -432,11 +444,16 @@ class PolicyActionHandler:
             if "classification" in params:
                 raw_classification = params["classification"]
                 allowed_classifications = rules.get("classification", [])
+                normalized_allowed = [
+                    item.strip().upper()
+                    for item in allowed_classifications
+                    if isinstance(item, str) and item.strip()
+                ]
                 if not isinstance(raw_classification, str) or not raw_classification.strip():
                     violations.append(
                         f"Data classification ({raw_classification!r}) must be one of {allowed_classifications}."
                     )
-                elif raw_classification.strip().upper() not in allowed_classifications:
+                elif raw_classification.strip().upper() not in normalized_allowed:
                     violations.append(
                         f"Data classification ({raw_classification!r}) is not in allowed levels {allowed_classifications}."
                     )
@@ -466,15 +483,44 @@ class PolicyActionHandler:
                     violations.append("Least privilege access control must be enforced.")
 
         elif policy_key == "AI_MODEL_USAGE":
-            approved_models = ["anthropic.claude-3-sonnet-20240229-v1:0", "amazon.titan-text-express-v1"]
+            approved_models = rules.get(
+                "approved_models",
+                list(_DEFAULT_APPROVED_MODELS),
+            )
+            approved_providers_raw = rules.get("approved_providers")
             raw_model_id = params.get("model_id", "")
-            model_id = raw_model_id.strip() if isinstance(raw_model_id, str) else raw_model_id
+            model_id = (
+                raw_model_id.strip() if isinstance(raw_model_id, str) else raw_model_id
+            )
 
             if not isinstance(model_id, str) or model_id not in approved_models:
-                violations.append(f"Model {raw_model_id} is not on the enterprise approved list.")
-            pii_filtering = _parse_bool_param(params, "pii_filtering_enabled", False, violations)
+                violations.append(
+                    f"Model {raw_model_id} is not on the enterprise approved list."
+                )
+            elif approved_providers_raw is not None:
+                allowed_providers = {
+                    p.strip().lower()
+                    for p in approved_providers_raw
+                    if isinstance(p, str) and p.strip()
+                }
+                provider = (
+                    model_id.split(".", 1)[0].strip().lower()
+                    if "." in model_id
+                    else ""
+                )
+                if provider not in allowed_providers:
+                    violations.append(
+                        f"Model provider {provider!r} for {raw_model_id} "
+                        f"is not in approved providers {approved_providers_raw}."
+                    )
+            pii_filtering = _parse_bool_param(
+                params, "pii_filtering_enabled", False, violations
+            )
             if rules.get("require_pii_filtering", True) and pii_filtering is False:
-                violations.append("PII filtering guardrails must be enabled for all Generative AI usage.")
+                violations.append(
+                    "PII filtering guardrails must be enabled "
+                    "for all Generative AI usage."
+                )
 
         elif policy_key == "INFRASTRUCTURE_SECURITY":
             allow_public_s3 = _parse_bool_param(params, "allow_public_s3", True, violations)
