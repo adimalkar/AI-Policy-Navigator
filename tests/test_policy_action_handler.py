@@ -682,6 +682,119 @@ class TestPolicyActionHandler(unittest.TestCase):
         body_omitted = json.loads(resp_omitted["response"]["responseBody"]["application/json"]["body"])
         self.assertTrue(body_omitted["compliant"])
 
+    def test_ai_model_usage_enforces_catalog_approved_providers_and_models(self):
+        # Restricting approved_providers must reject an otherwise listed model.
+        self.handler.policy_catalog["AI_MODEL_USAGE"]["approved_providers"] = [
+            "anthropic"
+        ]
+        res_disallowed_provider = self.handler.evaluate_compliance(
+            "AI_MODEL_USAGE",
+            {
+                "model_id": "amazon.titan-text-express-v1",
+                "pii_filtering_enabled": True,
+            },
+        )
+        self.assertFalse(res_disallowed_provider["compliant"])
+        self.assertEqual(res_disallowed_provider["status"], "REJECTED")
+        self.assertEqual(len(res_disallowed_provider["violations"]), 1)
+        self.assertIn("provider", res_disallowed_provider["violations"][0].lower())
+
+        # Empty approved_providers fails closed.
+        self.handler.policy_catalog["AI_MODEL_USAGE"]["approved_providers"] = []
+        res_empty_providers = self.handler.evaluate_compliance(
+            "AI_MODEL_USAGE",
+            {
+                "model_id": "anthropic.claude-3-sonnet-20240229-v1:0",
+                "pii_filtering_enabled": True,
+            },
+        )
+        self.assertFalse(res_empty_providers["compliant"])
+
+        # Custom catalog approved_models works when provider is approved.
+        self.handler.policy_catalog["AI_MODEL_USAGE"]["approved_providers"] = [
+            "anthropic"
+        ]
+        self.handler.policy_catalog["AI_MODEL_USAGE"]["approved_models"] = [
+            "anthropic.claude-3-5-sonnet-20240620-v1:0"
+        ]
+        res_custom_ok = self.handler.evaluate_compliance(
+            "AI_MODEL_USAGE",
+            {
+                "model_id": "anthropic.claude-3-5-sonnet-20240620-v1:0",
+                "pii_filtering_enabled": True,
+            },
+        )
+        self.assertTrue(res_custom_ok["compliant"])
+
+        res_old_model = self.handler.evaluate_compliance(
+            "AI_MODEL_USAGE",
+            {
+                "model_id": "anthropic.claude-3-sonnet-20240229-v1:0",
+                "pii_filtering_enabled": True,
+            },
+        )
+        self.assertFalse(res_old_model["compliant"])
+
+    def test_empty_scope_dict_rejected_and_bool_word_scope_is_symmetric(self):
+        with self.assertRaises(ValueError):
+            self.handler.register_exception(
+                policy_type="DATA_RETENTION",
+                exception_id="EXC-EMPTY-SCOPE",
+                justification="Must not silently become unscoped",
+                approved_by="SecOps",
+                scope={},
+            )
+
+        # Boolean words ('yes'/'no'/'on'/'off') match booleans symmetrically.
+        self.handler.register_exception(
+            policy_type="ACCESS_CONTROL",
+            exception_id="EXC-BOOL-WORDS",
+            justification="Test symmetric boolean scope matching",
+            approved_by="SecOps",
+            scope={"allow_legacy_auth": "yes", "mfa_enabled": "off"},
+        )
+        res_match = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"allow_legacy_auth": True, "mfa_enabled": False},
+            exception_id="EXC-BOOL-WORDS",
+        )
+        self.assertTrue(res_match["compliant"])
+        self.assertEqual(res_match["status"], "APPROVED_WITH_EXCEPTION")
+
+        # Numeric string '0' still must not match boolean False.
+        self.handler.register_exception(
+            policy_type="ACCESS_CONTROL",
+            exception_id="EXC-ZERO-STRICT",
+            justification="Strict type check for zero",
+            approved_by="SecOps",
+            scope={"tier": "0"},
+        )
+        res_zero = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": False, "tier": False},
+            exception_id="EXC-ZERO-STRICT",
+        )
+        self.assertFalse(res_zero["compliant"])
+        self.assertFalse(res_zero["has_exception"])
+
+    def test_data_retention_classification_catalog_case_normalization(self):
+        self.handler.policy_catalog["DATA_RETENTION"]["classification"] = [
+            "confidential",
+            "Restricted",
+        ]
+        res_ok = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 30, "encrypted": True, "classification": "CONFIDENTIAL"},
+        )
+        self.assertTrue(res_ok["compliant"])
+        self.assertEqual(res_ok["status"], "APPROVED")
+
+        res_bad = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 30, "encrypted": True, "classification": "INTERNAL"},
+        )
+        self.assertFalse(res_bad["compliant"])
+
 
 if __name__ == "__main__":
     unittest.main()
