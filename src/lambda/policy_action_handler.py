@@ -1,3 +1,4 @@
+import copy
 from datetime import date, datetime, timezone
 import json
 import logging
@@ -14,7 +15,15 @@ _DEFAULT_APPROVED_MODELS = (
     "anthropic.claude-3-sonnet-20240229-v1:0",
     "amazon.titan-text-express-v1",
 )
-_DATE_ONLY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE_ONLY_PATTERN = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+
+
+def _safe_repr(value: Any) -> str:
+    """Format values safely without failing on Python's int-to-str digit limit."""
+    try:
+        return repr(value)
+    except ValueError:
+        return f"<{type(value).__name__} exceeding string conversion limit>"
 
 
 def _coerce_bool(value: Any) -> bool:
@@ -29,27 +38,30 @@ def _coerce_bool(value: Any) -> bool:
             return True
         if normalized in _FALSE_STRINGS:
             return False
-    raise ValueError(f"Invalid boolean value: {value!r}")
+    raise ValueError(f"Invalid boolean value: {_safe_repr(value)}")
 
 
 def _coerce_number(value: Any, *, as_int: bool = False) -> Any:
     """Parse numeric and stringified numeric values while rejecting booleans and non-finite floats."""
     if isinstance(value, bool):
-        raise ValueError(f"Invalid numeric value: {value!r}")
+        raise ValueError(f"Invalid numeric value: {_safe_repr(value)}")
     if as_int:
         if isinstance(value, int):
             return value
         if isinstance(value, str):
             return int(value.strip())
-        raise ValueError(f"Invalid integer value: {value!r}")
-    if isinstance(value, (int, float)):
-        parsed = float(value)
-    elif isinstance(value, str):
-        parsed = float(value.strip())
-    else:
-        raise ValueError(f"Invalid numeric value: {value!r}")
+        raise ValueError(f"Invalid integer value: {_safe_repr(value)}")
+    try:
+        if isinstance(value, (int, float)):
+            parsed = float(value)
+        elif isinstance(value, str):
+            parsed = float(value.strip())
+        else:
+            raise ValueError(f"Invalid numeric value: {_safe_repr(value)}")
+    except OverflowError as exc:
+        raise ValueError(f"Invalid numeric value: {_safe_repr(value)}") from exc
     if parsed != parsed or parsed in (float("inf"), float("-inf")):
-        raise ValueError(f"Invalid numeric value: {value!r}")
+        raise ValueError(f"Invalid numeric value: {_safe_repr(value)}")
     return parsed
 
 
@@ -68,7 +80,7 @@ def _coerce_bedrock_value(value: Any, param_type: Optional[str] = None) -> Any:
         if kind == "array" and isinstance(value, str):
             parsed = json.loads(value)
             return parsed if isinstance(parsed, list) else value
-    except (ValueError, TypeError, json.JSONDecodeError):
+    except (ValueError, OverflowError, TypeError, json.JSONDecodeError):
         # Preserve raw value so policy validation can report a structured violation.
         return value
     return value
@@ -85,7 +97,9 @@ def _parse_bool_param(
     try:
         return _coerce_bool(raw)
     except ValueError:
-        violations.append(f"Invalid {key} value ({raw!r}): must be a boolean.")
+        violations.append(
+            f"Invalid {key} value ({_safe_repr(raw)}): must be a boolean."
+        )
         return None
 
 
@@ -103,7 +117,9 @@ def _parse_number_param(
         return _coerce_number(raw, as_int=as_int)
     except ValueError:
         expected = "an integer" if as_int else "a number"
-        violations.append(f"Invalid {key} value ({raw!r}): must be {expected}.")
+        violations.append(
+            f"Invalid {key} value ({_safe_repr(raw)}): must be {expected}."
+        )
         return None
 
 
@@ -135,6 +151,18 @@ def _parse_iso_datetime(value: str) -> datetime:
     return _normalize_utc_datetime(datetime.fromisoformat(normalized))
 
 
+def _scope_numbers_match(actual: Any, expected: Any) -> bool:
+    """Compare numeric scope constraints without overflow or int precision loss."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return False
+    if isinstance(actual, int) and isinstance(expected, int):
+        return actual == expected
+    try:
+        return _coerce_number(actual) == _coerce_number(expected)
+    except ValueError:
+        return False
+
+
 def _scope_values_match(actual: Any, expected: Any) -> bool:
     """Compare an observed parameter value against a registered exception scope constraint."""
     if isinstance(expected, bool):
@@ -147,12 +175,7 @@ def _scope_values_match(actual: Any, expected: Any) -> bool:
                 return False
         return False
     if isinstance(expected, (int, float)):
-        if isinstance(actual, bool):
-            return False
-        try:
-            return _coerce_number(actual) == float(expected)
-        except ValueError:
-            return False
+        return _scope_numbers_match(actual, expected)
     if isinstance(expected, str):
         if isinstance(actual, bool):
             normalized_expected = expected.strip().lower()
@@ -160,10 +183,7 @@ def _scope_values_match(actual: Any, expected: Any) -> bool:
                 return _coerce_bool(normalized_expected) is actual
             return False
         if isinstance(actual, (int, float)):
-            try:
-                return _coerce_number(expected) == float(actual)
-            except ValueError:
-                return False
+            return _scope_numbers_match(actual, expected)
         return isinstance(actual, str) and actual.strip().lower() == expected.strip().lower()
     return actual == expected
 
@@ -178,9 +198,15 @@ def _match_exception_scope(scope: Dict[str, Any], parameters: Dict[str, Any]) ->
         actual = parameters[key]
         if isinstance(expected, (list, tuple, set)):
             if not any(_scope_values_match(actual, candidate) for candidate in expected):
-                mismatches.append(f"'{key}'={actual!r} not in allowed scope {list(expected)!r}")
+                mismatches.append(
+                    f"'{key}'={_safe_repr(actual)} not in allowed scope "
+                    f"{_safe_repr(list(expected))}"
+                )
         elif not _scope_values_match(actual, expected):
-            mismatches.append(f"'{key}'={actual!r} does not match required {expected!r}")
+            mismatches.append(
+                f"'{key}'={_safe_repr(actual)} does not match required "
+                f"{_safe_repr(expected)}"
+            )
     return mismatches
 
 
@@ -317,7 +343,7 @@ class PolicyActionHandler:
                 cleaned_key = key.strip()
                 if cleaned_key in cleaned_scope:
                     raise ValueError(f"Duplicate scope key after normalization: {cleaned_key!r}.")
-                cleaned_scope[cleaned_key] = val
+                cleaned_scope[cleaned_key] = copy.deepcopy(val)
             normalized_scope = cleaned_scope
 
         exc_id = exception_id.strip()
@@ -366,7 +392,9 @@ class PolicyActionHandler:
         if exception_id is None or (isinstance(exception_id, str) and not exception_id.strip()):
             return False, None
 
-        exc_id = exception_id.strip() if isinstance(exception_id, str) else str(exception_id)
+        if not isinstance(exception_id, str):
+            return False, f"Invalid exception_id ({exception_id!r}): must be a string."
+        exc_id = exception_id.strip()
         if exc_id not in self.active_exceptions:
             return False, f"Exception {exc_id} was not found."
 
@@ -425,7 +453,17 @@ class PolicyActionHandler:
                 "reason": f"Unknown policy category: {policy_type}. Valid categories: {list(self.policy_catalog.keys())}"
             }
 
-        params = parameters if isinstance(parameters, dict) else {}
+        if not isinstance(parameters, dict):
+            return {
+                "compliant": False,
+                "policy_type": policy_type,
+                "violations": ["Invalid parameters payload: must be a dictionary."],
+                "status": "REJECTED",
+                "has_exception": False,
+                "exception_note": None,
+            }
+
+        params = parameters
         rules = self.policy_catalog[policy_key]
         violations: List[str] = []
 
@@ -433,9 +471,15 @@ class PolicyActionHandler:
             retention_days = _parse_number_param(params, "retention_days", 0, violations, as_int=True)
             if retention_days is not None:
                 if retention_days < 0:
-                    violations.append(f"Retention period ({retention_days} days) must be non-negative.")
+                    violations.append(
+                        f"Retention period ({_safe_repr(retention_days)} days) "
+                        "must be non-negative."
+                    )
                 elif retention_days > rules["max_days"]:
-                    violations.append(f"Retention period ({retention_days} days) exceeds maximum allowed ({rules['max_days']} days).")
+                    violations.append(
+                        f"Retention period ({_safe_repr(retention_days)} days) "
+                        f"exceeds maximum allowed ({rules['max_days']} days)."
+                    )
 
             encrypted = _parse_bool_param(params, "encrypted", False, violations)
             if rules.get("encryption_required", True) and encrypted is False:
@@ -451,11 +495,13 @@ class PolicyActionHandler:
                 ]
                 if not isinstance(raw_classification, str) or not raw_classification.strip():
                     violations.append(
-                        f"Data classification ({raw_classification!r}) must be one of {allowed_classifications}."
+                        f"Data classification ({_safe_repr(raw_classification)}) "
+                        f"must be one of {allowed_classifications}."
                     )
                 elif raw_classification.strip().upper() not in normalized_allowed:
                     violations.append(
-                        f"Data classification ({raw_classification!r}) is not in allowed levels {allowed_classifications}."
+                        f"Data classification ({_safe_repr(raw_classification)}) "
+                        f"is not in allowed levels {allowed_classifications}."
                     )
 
         elif policy_key == "ACCESS_CONTROL":
@@ -483,10 +529,15 @@ class PolicyActionHandler:
                     violations.append("Least privilege access control must be enforced.")
 
         elif policy_key == "AI_MODEL_USAGE":
-            approved_models = rules.get(
-                "approved_models",
-                list(_DEFAULT_APPROVED_MODELS),
-            )
+            if "approved_models" in rules:
+                raw_approved_models = rules["approved_models"]
+                approved_models = (
+                    raw_approved_models
+                    if isinstance(raw_approved_models, (list, tuple, set, frozenset))
+                    else []
+                )
+            else:
+                approved_models = list(_DEFAULT_APPROVED_MODELS)
             approved_providers_raw = rules.get("approved_providers")
             raw_model_id = params.get("model_id", "")
             model_id = (
@@ -494,8 +545,13 @@ class PolicyActionHandler:
             )
 
             if not isinstance(model_id, str) or model_id not in approved_models:
+                model_label = (
+                    raw_model_id
+                    if isinstance(raw_model_id, str)
+                    else _safe_repr(raw_model_id)
+                )
                 violations.append(
-                    f"Model {raw_model_id} is not on the enterprise approved list."
+                    f"Model {model_label} is not on the enterprise approved list."
                 )
             elif approved_providers_raw is not None:
                 allowed_providers = {
@@ -584,11 +640,10 @@ class PolicyActionHandler:
         waived_violations: List[Dict[str, Any]] = []
 
         for p_type, params in audit_request.items():
-            safe_params = params if isinstance(params, dict) else {}
-            exc_id = safe_params.get("exception_id")
+            exc_id = params.get("exception_id") if isinstance(params, dict) else None
             res = self.evaluate_compliance(
                 p_type,
-                safe_params,
+                params,
                 exception_id=exc_id,
                 evaluation_time=evaluation_time,
             )
@@ -661,7 +716,11 @@ class PolicyActionHandler:
         """
         Entry point to parse Amazon Bedrock Agent OpenAPI action invocation event.
         """
-        logger.info(f"Received Bedrock Agent Event: {json.dumps(event, default=str)}")
+        try:
+            serialized_event = json.dumps(event, default=str)
+        except (TypeError, ValueError):
+            serialized_event = _safe_repr(event)
+        logger.info(f"Received Bedrock Agent Event: {serialized_event}")
 
         if not isinstance(event, dict):
             return self._format_bedrock_response(

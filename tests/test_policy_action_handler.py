@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib
 import json
 import unittest
@@ -794,6 +794,191 @@ class TestPolicyActionHandler(unittest.TestCase):
             {"retention_days": 30, "encrypted": True, "classification": "INTERNAL"},
         )
         self.assertFalse(res_bad["compliant"])
+
+    def test_oversized_integer_and_large_int_scope_precision_handled_safely(self):
+        # Huge integer in float-backed rules must violate, not raise OverflowError.
+        res_tls = self.handler.evaluate_compliance(
+            "INFRASTRUCTURE_SECURITY",
+            {
+                "allow_public_s3": False,
+                "tls_version": 10**500,
+                "use_vpc_endpoint": True,
+            },
+        )
+        self.assertFalse(res_tls["compliant"])
+        self.assertEqual(res_tls["status"], "REJECTED")
+        self.assertEqual(len(res_tls["violations"]), 1)
+
+        res_timeout = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": True, "session_timeout_minutes": 10**500},
+        )
+        self.assertFalse(res_timeout["compliant"])
+        self.assertEqual(len(res_timeout["violations"]), 1)
+
+        res_retention_huge = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 10**5000, "encrypted": True},
+        )
+        self.assertFalse(res_retention_huge["compliant"])
+        self.assertEqual(len(res_retention_huge["violations"]), 1)
+
+        res_ai_huge = self.handler.evaluate_compliance(
+            "AI_MODEL_USAGE",
+            {"model_id": 10**5000, "pii_filtering_enabled": True},
+        )
+        self.assertFalse(res_ai_huge["compliant"])
+        self.assertEqual(len(res_ai_huge["violations"]), 1)
+
+        # Bedrock event with >4300-digit integer must not crash logging or coercion.
+        huge_event = {
+            "actionGroup": "PolicyActions",
+            "apiPath": "/evaluate",
+            "httpMethod": "POST",
+            "parameters": [
+                {
+                    "name": "policy_type",
+                    "type": "string",
+                    "value": "INFRASTRUCTURE_SECURITY",
+                },
+                {"name": "allow_public_s3", "type": "boolean", "value": "false"},
+                {"name": "tls_version", "type": "number", "value": 10**5000},
+                {"name": "use_vpc_endpoint", "type": "boolean", "value": "true"},
+            ],
+        }
+        huge_resp = self.handler.handle_bedrock_event(huge_event)
+        self.assertEqual(huge_resp["response"]["httpStatusCode"], 200)
+        huge_body = json.loads(
+            huge_resp["response"]["responseBody"]["application/json"]["body"]
+        )
+        self.assertFalse(huge_body["compliant"])
+        self.assertEqual(len(huge_body["violations"]), 1)
+
+        # Large integer scope constraints must match without float precision loss.
+        self.handler.register_exception(
+            policy_type="ACCESS_CONTROL",
+            exception_id="EXC-BIG-INT",
+            justification="Exact account ID matching",
+            approved_by="SecOps",
+            scope={"account_id": 10**20},
+        )
+        res_exact = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": False, "account_id": 10**20},
+            exception_id="EXC-BIG-INT",
+        )
+        self.assertTrue(res_exact["compliant"])
+        self.assertTrue(res_exact["has_exception"])
+
+        res_off_by_one = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": False, "account_id": 10**20 + 1},
+            exception_id="EXC-BIG-INT",
+        )
+        self.assertFalse(res_off_by_one["compliant"])
+        self.assertFalse(res_off_by_one["has_exception"])
+
+        # Overflow in scope matching must fail closed without OverflowError.
+        self.handler.register_exception(
+            policy_type="INFRASTRUCTURE_SECURITY",
+            exception_id="EXC-OVERFLOW-SCOPE",
+            justification="Overflow guard test",
+            approved_by="SecOps",
+            scope={"tls_version": 10**500},
+        )
+        res_scope_overflow = self.handler.evaluate_compliance(
+            "INFRASTRUCTURE_SECURITY",
+            {"allow_public_s3": False, "tls_version": 1.1, "use_vpc_endpoint": True},
+            exception_id="EXC-OVERFLOW-SCOPE",
+        )
+        self.assertFalse(res_scope_overflow["compliant"])
+        self.assertFalse(res_scope_overflow["has_exception"])
+
+    def test_non_dict_parameters_and_non_string_exception_id_fail_closed(self):
+        # Relaxing default rule must not allow non-dict parameters to pass as {}.
+        self.handler.policy_catalog["DATA_RETENTION"]["encryption_required"] = False
+        res_bad_params = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            "not-a-dict",  # type: ignore[arg-type]
+        )
+        self.assertFalse(res_bad_params["compliant"])
+        self.assertEqual(res_bad_params["status"], "REJECTED")
+        self.assertEqual(len(res_bad_params["violations"]), 1)
+        self.assertIn("dictionary", res_bad_params["violations"][0].lower())
+
+        audit_report = self.handler.evaluate_multi_policy_audit(
+            {"DATA_RETENTION": None}  # type: ignore[dict-item]
+        )
+        self.assertEqual(audit_report["compliant_domains"], 0)
+        self.assertEqual(audit_report["overall_status"], "ACTION_REQUIRED")
+        self.assertEqual(audit_report["total_violations"], 1)
+
+        res_bad_exc = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False},
+            exception_id=123,  # type: ignore[arg-type]
+        )
+        self.assertFalse(res_bad_exc["compliant"])
+        self.assertFalse(res_bad_exc["has_exception"])
+        self.assertIn("must be a string", res_bad_exc["exception_note"])
+
+    def test_scope_defensive_copy_compact_date_and_none_approved_models(self):
+        envs = ["dev", "sandbox"]
+        self.handler.register_exception(
+            policy_type="DATA_RETENTION",
+            exception_id="EXC-COMPACT-DATE",
+            justification="Compact date and immutable scope test",
+            approved_by="SecOps",
+            expires_at="20260601",
+            scope={"environment": envs},
+        )
+        # Mutating caller's list must not broaden registered exception scope.
+        envs.append("production")
+
+        res_prod = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False, "environment": "production"},
+            exception_id="EXC-COMPACT-DATE",
+            evaluation_time=datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc),
+        )
+        self.assertFalse(res_prod["compliant"])
+        self.assertFalse(res_prod["has_exception"])
+
+        # Compact YYYYMMDD remains valid through end of UTC day even in offset timezone.
+        ist = timezone(timedelta(hours=5, minutes=30))
+        still_same_utc_day = datetime(2026, 6, 2, 4, 0, tzinfo=ist)  # 22:30 UTC Jun 1
+        next_utc_day = datetime(2026, 6, 2, 6, 0, tzinfo=ist)  # 00:30 UTC Jun 2
+
+        res_valid = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False, "environment": "dev"},
+            exception_id="EXC-COMPACT-DATE",
+            evaluation_time=still_same_utc_day,
+        )
+        self.assertTrue(res_valid["compliant"])
+        self.assertTrue(res_valid["has_exception"])
+
+        res_expired = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False, "environment": "dev"},
+            exception_id="EXC-COMPACT-DATE",
+            evaluation_time=next_utc_day,
+        )
+        self.assertFalse(res_expired["compliant"])
+        self.assertFalse(res_expired["has_exception"])
+        self.assertIn("expired", res_expired["exception_note"].lower())
+
+        # None approved_models in catalog must fail closed instead of raising TypeError.
+        self.handler.policy_catalog["AI_MODEL_USAGE"]["approved_models"] = None
+        res_none_models = self.handler.evaluate_compliance(
+            "AI_MODEL_USAGE",
+            {
+                "model_id": "anthropic.claude-3-sonnet-20240229-v1:0",
+                "pii_filtering_enabled": True,
+            },
+        )
+        self.assertFalse(res_none_models["compliant"])
+        self.assertEqual(res_none_models["status"], "REJECTED")
 
 
 if __name__ == "__main__":
