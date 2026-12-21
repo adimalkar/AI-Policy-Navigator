@@ -1,7 +1,9 @@
 import copy
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 import json
 import logging
+import math
 import re
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -151,15 +153,40 @@ def _parse_iso_datetime(value: str) -> datetime:
     return _normalize_utc_datetime(datetime.fromisoformat(normalized))
 
 
+def _parse_exact_decimal(value: Any) -> Decimal:
+    """Parse an int, finite float, or numeric string into an exact finite Decimal."""
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid numeric value: {_safe_repr(value)}")
+    if isinstance(value, int):
+        parsed = Decimal(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Invalid numeric value: {_safe_repr(value)}")
+        parsed = Decimal(str(value))
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError(f"Invalid numeric value: {_safe_repr(value)}")
+        try:
+            parsed = Decimal(stripped)
+        except InvalidOperation as exc:
+            raise ValueError(f"Invalid numeric value: {_safe_repr(value)}") from exc
+    else:
+        raise ValueError(f"Invalid numeric value: {_safe_repr(value)}")
+    if not parsed.is_finite():
+        raise ValueError(f"Invalid numeric value: {_safe_repr(value)}")
+    return parsed
+
+
 def _scope_numbers_match(actual: Any, expected: Any) -> bool:
-    """Compare numeric scope constraints without overflow or int precision loss."""
+    """Compare numeric scope constraints without overflow or precision loss."""
     if isinstance(actual, bool) or isinstance(expected, bool):
         return False
     if isinstance(actual, int) and isinstance(expected, int):
         return actual == expected
     try:
-        return _coerce_number(actual) == _coerce_number(expected)
-    except ValueError:
+        return _parse_exact_decimal(actual) == _parse_exact_decimal(expected)
+    except (InvalidOperation, ValueError):
         return False
 
 
@@ -169,10 +196,9 @@ def _scope_values_match(actual: Any, expected: Any) -> bool:
         if isinstance(actual, bool):
             return actual is expected
         if isinstance(actual, str):
-            try:
-                return _coerce_bool(actual) is expected
-            except ValueError:
-                return False
+            normalized_actual = actual.strip().lower()
+            if normalized_actual in _SCOPE_BOOL_WORDS:
+                return _coerce_bool(normalized_actual) is expected
         return False
     if isinstance(expected, (int, float)):
         return _scope_numbers_match(actual, expected)
@@ -357,7 +383,7 @@ class PolicyActionHandler:
             "active": True
         }
         self.active_exceptions[exc_id] = record
-        return record
+        return copy.deepcopy(record)
 
     def revoke_exception(
         self,
@@ -379,7 +405,7 @@ class PolicyActionHandler:
             record["revoked_by"] = revoked_by.strip()
         if isinstance(reason, str) and reason.strip():
             record["revocation_reason"] = reason.strip()
-        return record
+        return copy.deepcopy(record)
 
     def _evaluate_exception(
         self,
@@ -393,7 +419,7 @@ class PolicyActionHandler:
             return False, None
 
         if not isinstance(exception_id, str):
-            return False, f"Invalid exception_id ({exception_id!r}): must be a string."
+            return False, f"Invalid exception_id ({_safe_repr(exception_id)}): must be a string."
         exc_id = exception_id.strip()
         if exc_id not in self.active_exceptions:
             return False, f"Exception {exc_id} was not found."
@@ -415,7 +441,7 @@ class PolicyActionHandler:
             except ValueError:
                 return (
                     False,
-                    f"Exception {exc_id} has invalid expiration timestamp ({expires_at!r}) and cannot be applied.",
+                    f"Exception {exc_id} has invalid expiration timestamp ({_safe_repr(expires_at)}) and cannot be applied.",
                 )
             now = _normalize_utc_datetime(evaluation_time) if evaluation_time is not None else datetime.now(timezone.utc)
             if now >= expires_dt:
@@ -443,7 +469,7 @@ class PolicyActionHandler:
         if not isinstance(policy_type, str) or not policy_type.strip():
             return {
                 "compliant": False,
-                "reason": f"Unknown policy category: {policy_type}. Valid categories: {list(self.policy_catalog.keys())}"
+                "reason": f"Unknown policy category: {_safe_repr(policy_type)}. Valid categories: {list(self.policy_catalog.keys())}"
             }
 
         policy_key = policy_type.strip().upper()
@@ -487,7 +513,12 @@ class PolicyActionHandler:
 
             if "classification" in params:
                 raw_classification = params["classification"]
-                allowed_classifications = rules.get("classification", [])
+                raw_allowed_classifications = rules.get("classification", [])
+                allowed_classifications = (
+                    raw_allowed_classifications
+                    if isinstance(raw_allowed_classifications, (list, tuple, set, frozenset))
+                    else []
+                )
                 normalized_allowed = [
                     item.strip().upper()
                     for item in allowed_classifications
@@ -554,11 +585,14 @@ class PolicyActionHandler:
                     f"Model {model_label} is not on the enterprise approved list."
                 )
             elif approved_providers_raw is not None:
-                allowed_providers = {
-                    p.strip().lower()
-                    for p in approved_providers_raw
-                    if isinstance(p, str) and p.strip()
-                }
+                if not isinstance(approved_providers_raw, (list, tuple, set, frozenset)):
+                    allowed_providers = set()
+                else:
+                    allowed_providers = {
+                        p.strip().lower()
+                        for p in approved_providers_raw
+                        if isinstance(p, str) and p.strip()
+                    }
                 provider = (
                     model_id.split(".", 1)[0].strip().lower()
                     if "." in model_id
@@ -567,7 +601,7 @@ class PolicyActionHandler:
                 if provider not in allowed_providers:
                     violations.append(
                         f"Model provider {provider!r} for {raw_model_id} "
-                        f"is not in approved providers {approved_providers_raw}."
+                        f"is not in approved providers {_safe_repr(approved_providers_raw)}."
                     )
             pii_filtering = _parse_bool_param(
                 params, "pii_filtering_enabled", False, violations
