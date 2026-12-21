@@ -980,6 +980,230 @@ class TestPolicyActionHandler(unittest.TestCase):
         self.assertFalse(res_none_models["compliant"])
         self.assertEqual(res_none_models["status"], "REJECTED")
 
+    def test_exception_records_returned_by_register_and_revoke_are_isolated(self):
+        registered = self.handler.register_exception(
+            policy_type="DATA_RETENTION",
+            exception_id="EXC-IMMUTABLE-RET",
+            justification="Sandbox migration",
+            approved_by="CISO",
+            expires_at="2026-06-01T00:00:00Z",
+            scope={"environment": ["dev"]},
+        )
+        registered["scope"]["environment"].append("production")
+        registered["expires_at"] = None
+
+        res_prod = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False, "environment": "production"},
+            exception_id="EXC-IMMUTABLE-RET",
+            evaluation_time=datetime(2026, 5, 1, tzinfo=timezone.utc),
+        )
+        self.assertFalse(res_prod["compliant"])
+        self.assertFalse(res_prod["has_exception"])
+
+        res_expired = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False, "environment": "dev"},
+            exception_id="EXC-IMMUTABLE-RET",
+            evaluation_time=datetime(2026, 6, 2, tzinfo=timezone.utc),
+        )
+        self.assertFalse(res_expired["compliant"])
+        self.assertFalse(res_expired["has_exception"])
+        self.assertIn("expired", res_expired["exception_note"].lower())
+
+        revoked = self.handler.revoke_exception("EXC-IMMUTABLE-RET", revoked_by="CISO")
+        revoked["active"] = True
+
+        res_after_revoke = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False, "environment": "dev"},
+            exception_id="EXC-IMMUTABLE-RET",
+            evaluation_time=datetime(2026, 5, 1, tzinfo=timezone.utc),
+        )
+        self.assertFalse(res_after_revoke["compliant"])
+        self.assertFalse(res_after_revoke["has_exception"])
+        self.assertIn("revoked", res_after_revoke["exception_note"].lower())
+
+    def test_scope_matching_exact_string_numbers_and_symmetric_bool_words(self):
+        # Stringified large integers must not lose precision against int scope values.
+        self.handler.register_exception(
+            policy_type="ACCESS_CONTROL",
+            exception_id="EXC-STR-BIG-INT",
+            justification="Exact stringified account ID",
+            approved_by="SecOps",
+            scope={"account_id": 10**20},
+        )
+        res_exact_str = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": False, "account_id": str(10**20)},
+            exception_id="EXC-STR-BIG-INT",
+        )
+        self.assertTrue(res_exact_str["compliant"])
+        self.assertTrue(res_exact_str["has_exception"])
+
+        res_off_by_one_str = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": False, "account_id": str(10**20 + 1)},
+            exception_id="EXC-STR-BIG-INT",
+        )
+        self.assertFalse(res_off_by_one_str["compliant"])
+        self.assertFalse(res_off_by_one_str["has_exception"])
+
+        # Reverse direction: string scope vs int parameter and oversized exact ints.
+        self.handler.register_exception(
+            policy_type="ACCESS_CONTROL",
+            exception_id="EXC-INT-VS-STR-SCOPE",
+            justification="Reverse precision check",
+            approved_by="SecOps",
+            scope={"account_id": str(10**20), "tenant_id": 10**500},
+        )
+        res_reverse_ok = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": False, "account_id": 10**20, "tenant_id": str(10**500)},
+            exception_id="EXC-INT-VS-STR-SCOPE",
+        )
+        self.assertTrue(res_reverse_ok["compliant"])
+
+        res_reverse_bad = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": False, "account_id": 10**20 + 1, "tenant_id": str(10**500)},
+            exception_id="EXC-INT-VS-STR-SCOPE",
+        )
+        self.assertFalse(res_reverse_bad["compliant"])
+
+        # Exact decimal matching rejects sub-ULP float rounding and non-finite strings.
+        self.handler.register_exception(
+            policy_type="INFRASTRUCTURE_SECURITY",
+            exception_id="EXC-EXACT-DEC",
+            justification="Exact TLS decimal scope",
+            approved_by="Cloud Security",
+            scope={"tls_version": "1.2"},
+        )
+        res_dec_ok = self.handler.evaluate_compliance(
+            "INFRASTRUCTURE_SECURITY",
+            {"allow_public_s3": True, "tls_version": 1.2, "use_vpc_endpoint": True},
+            exception_id="EXC-EXACT-DEC",
+        )
+        self.assertTrue(res_dec_ok["compliant"])
+
+        for bad_tls in ("1.20000000000000001", "nan", "sNaN", "inf", ""):
+            res_dec_bad = self.handler.evaluate_compliance(
+                "INFRASTRUCTURE_SECURITY",
+                {"allow_public_s3": True, "tls_version": bad_tls, "use_vpc_endpoint": True},
+                exception_id="EXC-EXACT-DEC",
+            )
+            self.assertFalse(res_dec_bad["compliant"])
+            self.assertFalse(res_dec_bad["has_exception"])
+
+        # Numeric strings '1'/'0' must NOT match bool True/False in either direction.
+        self.handler.register_exception(
+            policy_type="ACCESS_CONTROL",
+            exception_id="EXC-BOOL-NO-DIGITS",
+            justification="Symmetric boolean-word scope",
+            approved_by="SecOps",
+            scope={"flag_on": True, "flag_off": False},
+        )
+        res_digits_rejected = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": False, "flag_on": "1", "flag_off": "0"},
+            exception_id="EXC-BOOL-NO-DIGITS",
+        )
+        self.assertFalse(res_digits_rejected["compliant"])
+        self.assertFalse(res_digits_rejected["has_exception"])
+
+        res_words_accepted = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": False, "flag_on": "yes", "flag_off": "off"},
+            exception_id="EXC-BOOL-NO-DIGITS",
+        )
+        self.assertTrue(res_words_accepted["compliant"])
+        self.assertTrue(res_words_accepted["has_exception"])
+
+    def test_non_collection_catalog_classification_and_approved_providers_fail_closed(self):
+        # Bare string classification must not match individual characters.
+        self.handler.policy_catalog["DATA_RETENTION"]["classification"] = "INTERNAL"
+        for candidate in ("N", "INTERNAL"):
+            res = self.handler.evaluate_compliance(
+                "DATA_RETENTION",
+                {"retention_days": 30, "encrypted": True, "classification": candidate},
+            )
+            self.assertFalse(res["compliant"])
+            self.assertEqual(res["status"], "REJECTED")
+
+        # Non-iterable classification values must fail closed instead of raising TypeError.
+        for bad_catalog in (None, 123):
+            self.handler.policy_catalog["DATA_RETENTION"]["classification"] = bad_catalog
+            res = self.handler.evaluate_compliance(
+                "DATA_RETENTION",
+                {"retention_days": 30, "encrypted": True, "classification": "INTERNAL"},
+            )
+            self.assertFalse(res["compliant"])
+            self.assertEqual(len(res["violations"]), 1)
+
+        # Bare string or non-iterable approved_providers must fail closed cleanly.
+        self.handler.policy_catalog["AI_MODEL_USAGE"]["approved_models"] = ["n.fake-model"]
+        for bad_providers in ("anthropic", 123, 10**5000):
+            self.handler.policy_catalog["AI_MODEL_USAGE"]["approved_providers"] = bad_providers
+            res = self.handler.evaluate_compliance(
+                "AI_MODEL_USAGE",
+                {"model_id": "n.fake-model", "pii_filtering_enabled": True},
+            )
+            self.assertFalse(res["compliant"])
+            self.assertEqual(res["status"], "REJECTED")
+            self.assertEqual(len(res["violations"]), 1)
+
+    def test_oversized_int_policy_type_exception_id_and_corrupted_expiry_fail_closed(self):
+        huge = 10**5000
+        res_policy = self.handler.evaluate_compliance(huge, {})  # type: ignore[arg-type]
+        self.assertFalse(res_policy["compliant"])
+        self.assertIn("Unknown policy category", res_policy["reason"])
+
+        res_exc = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False},
+            exception_id=huge,  # type: ignore[arg-type]
+        )
+        self.assertFalse(res_exc["compliant"])
+        self.assertFalse(res_exc["has_exception"])
+        self.assertIn("must be a string", res_exc["exception_note"])
+
+        self.handler.register_exception(
+            policy_type="DATA_RETENTION",
+            exception_id="EXC-HUGE-EXP",
+            justification="Corrupted expiry guard",
+            approved_by="SecOps",
+        )
+        self.handler.active_exceptions["EXC-HUGE-EXP"]["expires_at"] = huge
+        res_corrupt = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False},
+            exception_id="EXC-HUGE-EXP",
+        )
+        self.assertFalse(res_corrupt["compliant"])
+        self.assertFalse(res_corrupt["has_exception"])
+        self.assertIn("invalid expiration", res_corrupt["exception_note"].lower())
+
+        bedrock_huge_policy = {
+            "actionGroup": "PolicyActions",
+            "apiPath": "/evaluate",
+            "httpMethod": "POST",
+            "parameters": [
+                {"name": "policy_type", "type": "string", "value": huge},
+            ],
+        }
+        resp = self.handler.handle_bedrock_event(bedrock_huge_policy)
+        self.assertEqual(resp["response"]["httpStatusCode"], 400)
+        body = json.loads(resp["response"]["responseBody"]["application/json"]["body"])
+        self.assertFalse(body["compliant"])
+        self.assertIn("Unknown policy category", body["reason"])
+
+        audit_report = self.handler.evaluate_multi_policy_audit(
+            {huge: {"encrypted": True}}  # type: ignore[dict-item]
+        )
+        self.assertEqual(audit_report["compliant_domains"], 0)
+        self.assertEqual(audit_report["overall_status"], "ACTION_REQUIRED")
+        self.assertEqual(audit_report["total_violations"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
