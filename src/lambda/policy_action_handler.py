@@ -78,7 +78,7 @@ def _coerce_bedrock_value(value: Any, param_type: Optional[str] = None) -> Any:
         if kind == "integer":
             return _coerce_number(value, as_int=True)
         if kind == "number":
-            return _coerce_number(value, as_int=False)
+            return _coerce_number_preserving_precision(value)
         if kind == "array" and isinstance(value, str):
             parsed = json.loads(value)
             return parsed if isinstance(parsed, list) else value
@@ -178,6 +178,47 @@ def _parse_exact_decimal(value: Any) -> Decimal:
     return parsed
 
 
+def _coerce_number_preserving_precision(value: Any) -> Any:
+    """Parse a number to float only when conversion does not lose precision."""
+    parsed = _coerce_number(value, as_int=False)
+    if isinstance(value, (int, str)):
+        exact = _parse_exact_decimal(value)
+        if _parse_exact_decimal(parsed) != exact:
+            return value.strip() if isinstance(value, str) else value
+    return parsed
+
+
+def _compare_numeric_threshold(
+    raw_value: Any,
+    parsed_float: float,
+    threshold: Any,
+) -> int:
+    """Compare raw numeric input to a threshold without sub-ULP rounding loss."""
+    try:
+        exact_value = _parse_exact_decimal(raw_value)
+        exact_threshold = _parse_exact_decimal(threshold)
+        if exact_value < exact_threshold:
+            return -1
+        if exact_value > exact_threshold:
+            return 1
+        return 0
+    except (InvalidOperation, ValueError):
+        if parsed_float < threshold:
+            return -1
+        if parsed_float > threshold:
+            return 1
+        return 0
+
+
+def _format_numeric_label(raw_value: Any, parsed_float: float) -> Any:
+    """Preserve exact string/integer representation in violation messages."""
+    if isinstance(raw_value, str):
+        return raw_value.strip()
+    if isinstance(raw_value, int) and not isinstance(raw_value, bool):
+        return raw_value
+    return parsed_float
+
+
 def _scope_numbers_match(actual: Any, expected: Any) -> bool:
     """Compare numeric scope constraints without overflow or precision loss."""
     if isinstance(actual, bool) or isinstance(expected, bool):
@@ -222,7 +263,7 @@ def _match_exception_scope(scope: Dict[str, Any], parameters: Dict[str, Any]) ->
             mismatches.append(f"missing required scope parameter '{key}'")
             continue
         actual = parameters[key]
-        if isinstance(expected, (list, tuple, set)):
+        if isinstance(expected, (list, tuple, set, frozenset)):
             if not any(_scope_values_match(actual, candidate) for candidate in expected):
                 mismatches.append(
                     f"'{key}'={_safe_repr(actual)} not in allowed scope "
@@ -527,12 +568,13 @@ class PolicyActionHandler:
                 if not isinstance(raw_classification, str) or not raw_classification.strip():
                     violations.append(
                         f"Data classification ({_safe_repr(raw_classification)}) "
-                        f"must be one of {allowed_classifications}."
+                        f"must be one of {_safe_repr(allowed_classifications)}."
                     )
                 elif raw_classification.strip().upper() not in normalized_allowed:
                     violations.append(
                         f"Data classification ({_safe_repr(raw_classification)}) "
-                        f"is not in allowed levels {allowed_classifications}."
+                        f"is not in allowed levels "
+                        f"{_safe_repr(allowed_classifications)}."
                     )
 
         elif policy_key == "ACCESS_CONTROL":
@@ -545,13 +587,23 @@ class PolicyActionHandler:
                     params, "session_timeout_minutes", rules["session_timeout_minutes"], violations, as_int=False
                 )
                 if timeout_minutes is not None:
-                    if timeout_minutes <= 0:
+                    raw_timeout = params["session_timeout_minutes"]
+                    timeout_label = _format_numeric_label(raw_timeout, timeout_minutes)
+                    max_timeout = rules["session_timeout_minutes"]
+                    if _compare_numeric_threshold(raw_timeout, timeout_minutes, 0) <= 0:
                         violations.append(
-                            f"Session timeout ({timeout_minutes} minutes) must be greater than zero."
+                            f"Session timeout ({timeout_label} minutes) "
+                            "must be greater than zero."
                         )
-                    elif timeout_minutes > rules["session_timeout_minutes"]:
+                    elif (
+                        _compare_numeric_threshold(
+                            raw_timeout, timeout_minutes, max_timeout
+                        )
+                        > 0
+                    ):
                         violations.append(
-                            f"Session timeout ({timeout_minutes} minutes) exceeds maximum allowed ({rules['session_timeout_minutes']} minutes)."
+                            f"Session timeout ({timeout_label} minutes) "
+                            f"exceeds maximum allowed ({max_timeout} minutes)."
                         )
 
             if "least_privilege_enforced" in params:
@@ -584,7 +636,7 @@ class PolicyActionHandler:
                 violations.append(
                     f"Model {model_label} is not on the enterprise approved list."
                 )
-            elif approved_providers_raw is not None:
+            elif "approved_providers" in rules:
                 if not isinstance(approved_providers_raw, (list, tuple, set, frozenset)):
                     allowed_providers = set()
                 else:
@@ -618,8 +670,15 @@ class PolicyActionHandler:
                 violations.append("Public S3 bucket access is strictly prohibited under infrastructure security policy.")
 
             tls_version = _parse_number_param(params, "tls_version", 1.0, violations, as_int=False)
-            if tls_version is not None and tls_version < rules["min_tls_version"]:
-                violations.append(f"TLS version ({tls_version}) does not meet minimum requirement ({rules['min_tls_version']}).")
+            if tls_version is not None:
+                raw_tls = params.get("tls_version", 1.0)
+                min_tls = rules["min_tls_version"]
+                if _compare_numeric_threshold(raw_tls, tls_version, min_tls) < 0:
+                    tls_label = _format_numeric_label(raw_tls, tls_version)
+                    violations.append(
+                        f"TLS version ({tls_label}) does not meet "
+                        f"minimum requirement ({min_tls})."
+                    )
 
             use_vpc_endpoint = _parse_bool_param(params, "use_vpc_endpoint", False, violations)
             if rules["require_vpc_endpoints"] and use_vpc_endpoint is False:

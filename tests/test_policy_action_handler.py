@@ -1204,6 +1204,260 @@ class TestPolicyActionHandler(unittest.TestCase):
         self.assertEqual(audit_report["overall_status"], "ACTION_REQUIRED")
         self.assertEqual(audit_report["total_violations"], 1)
 
+    def test_exact_numeric_thresholds_prevent_sub_ulp_and_large_int_bypasses(self):
+        # Sub-ULP TLS version below 1.2 must not round up to 1.2 and pass.
+        res_tls_sub = self.handler.evaluate_compliance(
+            "INFRASTRUCTURE_SECURITY",
+            {
+                "allow_public_s3": False,
+                "tls_version": "1.19999999999999999",
+                "use_vpc_endpoint": True,
+            },
+        )
+        self.assertFalse(res_tls_sub["compliant"])
+        self.assertEqual(res_tls_sub["status"], "REJECTED")
+        self.assertEqual(len(res_tls_sub["violations"]), 1)
+        self.assertIn("1.19999999999999999", res_tls_sub["violations"][0])
+
+        res_tls_exact = self.handler.evaluate_compliance(
+            "INFRASTRUCTURE_SECURITY",
+            {
+                "allow_public_s3": False,
+                "tls_version": "1.20000000000000000",
+                "use_vpc_endpoint": True,
+            },
+        )
+        self.assertTrue(res_tls_exact["compliant"])
+
+        # Sub-ULP session timeout above 15 must not round down to 15.0 and pass.
+        res_timeout_sub = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": True, "session_timeout_minutes": "15.0000000000000001"},
+        )
+        self.assertFalse(res_timeout_sub["compliant"])
+        self.assertEqual(len(res_timeout_sub["violations"]), 1)
+        self.assertIn("15.0000000000000001", res_timeout_sub["violations"][0])
+
+        res_timeout_exact = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": True, "session_timeout_minutes": "15.0000000000000000"},
+        )
+        self.assertTrue(res_timeout_exact["compliant"])
+
+        # Negative underflow is rejected with exact label; out-of-range exp fails safe.
+        res_neg_underflow = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": True, "session_timeout_minutes": "-1e-400"},
+        )
+        self.assertFalse(res_neg_underflow["compliant"])
+        self.assertIn("-1e-400", res_neg_underflow["violations"][0])
+
+        res_pos_underflow = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": True, "session_timeout_minutes": "1e-400"},
+        )
+        self.assertTrue(res_pos_underflow["compliant"])
+
+        res_extreme_pos = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": True, "session_timeout_minutes": "1.0e-1000000000000"},
+        )
+        self.assertTrue(res_extreme_pos["compliant"])
+
+        res_extreme_neg = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": True, "session_timeout_minutes": "-1.0e-1000000000000"},
+        )
+        self.assertFalse(res_extreme_neg["compliant"])
+        self.assertIn("-1.0e-1000000000000", res_extreme_neg["violations"][0])
+
+        res_invalid_dec_exp = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {
+                "mfa_enabled": True,
+                "session_timeout_minutes": "1.0e-999999999999999999999",
+            },
+        )
+        self.assertFalse(res_invalid_dec_exp["compliant"])
+
+        # Large integer timeout exceeding a large integer catalog max must be rejected.
+        self.handler.policy_catalog["ACCESS_CONTROL"]["session_timeout_minutes"] = (
+            10**20
+        )
+        res_big_timeout = self.handler.evaluate_compliance(
+            "ACCESS_CONTROL",
+            {"mfa_enabled": True, "session_timeout_minutes": 10**20 + 1},
+        )
+        self.assertFalse(res_big_timeout["compliant"])
+        self.assertIn(str(10**20 + 1), res_big_timeout["violations"][0])
+
+    def test_bedrock_number_coercion_preserves_precision_for_thresholds_and_scope(self):
+        # Sub-ULP TLS version via Bedrock type=number must still reject.
+        tls_event = {
+            "actionGroup": "PolicyActions",
+            "apiPath": "/evaluate",
+            "httpMethod": "POST",
+            "parameters": [
+                {
+                    "name": "policy_type",
+                    "type": "string",
+                    "value": "INFRASTRUCTURE_SECURITY",
+                },
+                {"name": "allow_public_s3", "type": "boolean", "value": "false"},
+                {
+                    "name": "tls_version",
+                    "type": "number",
+                    "value": "1.19999999999999999",
+                },
+                {"name": "use_vpc_endpoint", "type": "boolean", "value": "true"},
+            ],
+        }
+        tls_body = json.loads(
+            self.handler.handle_bedrock_event(tls_event)["response"]["responseBody"][
+                "application/json"
+            ]["body"]
+        )
+        self.assertFalse(tls_body["compliant"])
+        self.assertIn("1.19999999999999999", tls_body["violations"][0])
+
+        # Sub-ULP session timeout via Bedrock type=number must still reject.
+        timeout_event = {
+            "actionGroup": "PolicyActions",
+            "apiPath": "/evaluate",
+            "httpMethod": "POST",
+            "parameters": [
+                {"name": "policy_type", "type": "string", "value": "ACCESS_CONTROL"},
+                {"name": "mfa_enabled", "type": "boolean", "value": "true"},
+                {
+                    "name": "session_timeout_minutes",
+                    "type": "number",
+                    "value": "15.0000000000000001",
+                },
+            ],
+        }
+        timeout_body = json.loads(
+            self.handler.handle_bedrock_event(timeout_event)["response"][
+                "responseBody"
+            ]["application/json"]["body"]
+        )
+        self.assertFalse(timeout_body["compliant"])
+        self.assertIn("15.0000000000000001", timeout_body["violations"][0])
+
+        # Large integer scope values via Bedrock type=number must not lose precision.
+        self.handler.register_exception(
+            policy_type="ACCESS_CONTROL",
+            exception_id="EXC-BEDROCK-BIG",
+            justification="Exact account scope via Bedrock number param",
+            approved_by="SecOps",
+            scope={"account_id": 10**20},
+        )
+        for bad_acct in (str(10**20 + 1), 10**20 + 1):
+            bad_event = {
+                "actionGroup": "PolicyActions",
+                "apiPath": "/evaluate",
+                "httpMethod": "POST",
+                "parameters": [
+                    {"name": "policy_type", "type": "string", "value": "ACCESS_CONTROL"},
+                    {"name": "mfa_enabled", "type": "boolean", "value": "false"},
+                    {"name": "account_id", "type": "number", "value": bad_acct},
+                    {
+                        "name": "exception_id",
+                        "type": "string",
+                        "value": "EXC-BEDROCK-BIG",
+                    },
+                ],
+            }
+            bad_body = json.loads(
+                self.handler.handle_bedrock_event(bad_event)["response"][
+                    "responseBody"
+                ]["application/json"]["body"]
+            )
+            self.assertFalse(bad_body["compliant"])
+            self.assertFalse(bad_body["has_exception"])
+
+        ok_event = {
+            "actionGroup": "PolicyActions",
+            "apiPath": "/evaluate",
+            "httpMethod": "POST",
+            "parameters": [
+                {"name": "policy_type", "type": "string", "value": "ACCESS_CONTROL"},
+                {"name": "mfa_enabled", "type": "boolean", "value": "false"},
+                {"name": "account_id", "type": "number", "value": str(10**20)},
+                {"name": "exception_id", "type": "string", "value": "EXC-BEDROCK-BIG"},
+            ],
+        }
+        ok_body = json.loads(
+            self.handler.handle_bedrock_event(ok_event)["response"]["responseBody"][
+                "application/json"
+            ]["body"]
+        )
+        self.assertTrue(ok_body["compliant"])
+        self.assertTrue(ok_body["has_exception"])
+
+    def test_explicit_none_approved_providers_frozenset_scope_and_safe_classification(
+        self,
+    ):
+        # Explicit approved_providers=None must fail closed instead of skipping checks.
+        self.handler.policy_catalog["AI_MODEL_USAGE"]["approved_providers"] = None
+        res_none_prov = self.handler.evaluate_compliance(
+            "AI_MODEL_USAGE",
+            {
+                "model_id": "anthropic.claude-3-sonnet-20240229-v1:0",
+                "pii_filtering_enabled": True,
+            },
+        )
+        self.assertFalse(res_none_prov["compliant"])
+        self.assertEqual(res_none_prov["status"], "REJECTED")
+        self.assertIn("provider", res_none_prov["violations"][0].lower())
+
+        # Omitting approved_providers still skips provider filtering.
+        del self.handler.policy_catalog["AI_MODEL_USAGE"]["approved_providers"]
+        res_omitted_prov = self.handler.evaluate_compliance(
+            "AI_MODEL_USAGE",
+            {
+                "model_id": "anthropic.claude-3-sonnet-20240229-v1:0",
+                "pii_filtering_enabled": True,
+            },
+        )
+        self.assertTrue(res_omitted_prov["compliant"])
+
+        # frozenset allow-list scope matches members and rejects non-members.
+        self.handler.register_exception(
+            policy_type="DATA_RETENTION",
+            exception_id="EXC-FROZENSET",
+            justification="Immutable allow-list scope",
+            approved_by="SecOps",
+            scope={"environment": frozenset({"dev", "sandbox"})},
+        )
+        res_fs_match = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False, "environment": "dev"},
+            exception_id="EXC-FROZENSET",
+        )
+        self.assertTrue(res_fs_match["compliant"])
+        self.assertTrue(res_fs_match["has_exception"])
+
+        res_fs_miss = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False, "environment": "prod"},
+            exception_id="EXC-FROZENSET",
+        )
+        self.assertFalse(res_fs_miss["compliant"])
+        self.assertFalse(res_fs_miss["has_exception"])
+
+        # Oversized int in corrupted classification catalog list must not crash.
+        self.handler.policy_catalog["DATA_RETENTION"]["classification"] = [10**5000]
+        res_huge_class = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 30, "encrypted": True, "classification": "INTERNAL"},
+        )
+        self.assertFalse(res_huge_class["compliant"])
+        self.assertEqual(len(res_huge_class["violations"]), 1)
+        self.assertIn(
+            "exceeding string conversion limit",
+            res_huge_class["violations"][0],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
