@@ -69,9 +69,9 @@ def _coerce_number(value: Any, *, as_int: bool = False) -> Any:
 
 def _coerce_bedrock_value(value: Any, param_type: Optional[str] = None) -> Any:
     """Coerce Amazon Bedrock Agent string-serialized parameter values using declared OpenAPI types."""
-    if value is None or not param_type:
+    if value is None or not isinstance(param_type, str) or not param_type.strip():
         return value
-    kind = str(param_type).strip().lower()
+    kind = param_type.strip().lower()
     try:
         if kind == "boolean":
             return _coerce_bool(value)
@@ -129,7 +129,12 @@ def _normalize_utc_datetime(dt: datetime) -> datetime:
     """Normalize naive or offset-aware datetimes to UTC."""
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError(
+            "Timestamp overflows the supported UTC datetime range."
+        ) from exc
 
 
 def _parse_iso_datetime(value: str) -> datetime:
@@ -186,6 +191,16 @@ def _coerce_number_preserving_precision(value: Any) -> Any:
         if _parse_exact_decimal(parsed) != exact:
             return value.strip() if isinstance(value, str) else value
     return parsed
+
+
+def _parse_catalog_threshold(rules: Dict[str, Any], key: str) -> Optional[Decimal]:
+    """Parse a numeric policy catalog threshold, returning None when invalid."""
+    if key not in rules:
+        return None
+    try:
+        return _parse_exact_decimal(rules[key])
+    except ValueError:
+        return None
 
 
 def _compare_numeric_threshold(
@@ -466,7 +481,13 @@ class PolicyActionHandler:
             return False, f"Exception {exc_id} was not found."
 
         exc = self.active_exceptions[exc_id]
-        if not exc.get("active", False):
+        if not isinstance(exc, dict):
+            return (
+                False,
+                f"Exception {exc_id} record is corrupted and cannot be applied.",
+            )
+
+        if exc.get("active") is not True:
             return False, f"Exception {exc_id} is inactive or has been revoked."
 
         if exc.get("policy_type") != policy_key:
@@ -489,7 +510,13 @@ class PolicyActionHandler:
                 return False, f"Exception {exc_id} expired at {expires_at} and cannot be applied."
 
         scope = exc.get("scope")
-        if scope:
+        if scope is not None:
+            if not isinstance(scope, dict) or not scope:
+                return (
+                    False,
+                    f"Exception {exc_id} has invalid scope configuration "
+                    f"({_safe_repr(scope)}) and cannot be applied.",
+                )
             mismatches = _match_exception_scope(scope, parameters)
             if mismatches:
                 return False, f"Exception {exc_id} scope mismatch: {'; '.join(mismatches)}."
@@ -535,17 +562,27 @@ class PolicyActionHandler:
         violations: List[str] = []
 
         if policy_key == "DATA_RETENTION":
-            retention_days = _parse_number_param(params, "retention_days", 0, violations, as_int=True)
+            retention_days = _parse_number_param(
+                params, "retention_days", 0, violations, as_int=True
+            )
+            max_days = _parse_catalog_threshold(rules, "max_days")
             if retention_days is not None:
                 if retention_days < 0:
                     violations.append(
                         f"Retention period ({_safe_repr(retention_days)} days) "
                         "must be non-negative."
                     )
-                elif retention_days > rules["max_days"]:
+                elif max_days is None:
+                    violations.append(
+                        "Invalid policy catalog max_days value "
+                        f"({_safe_repr(rules.get('max_days'))}): "
+                        "must be a finite number."
+                    )
+                elif Decimal(retention_days) > max_days:
                     violations.append(
                         f"Retention period ({_safe_repr(retention_days)} days) "
-                        f"exceeds maximum allowed ({rules['max_days']} days)."
+                        f"exceeds maximum allowed ({_safe_repr(rules['max_days'])} "
+                        "days)."
                     )
 
             encrypted = _parse_bool_param(params, "encrypted", False, violations)
@@ -583,27 +620,41 @@ class PolicyActionHandler:
                 violations.append("Multi-Factor Authentication (MFA) must be enabled.")
 
             if "session_timeout_minutes" in params:
+                max_timeout_raw = rules.get("session_timeout_minutes")
+                max_timeout_exact = _parse_catalog_threshold(
+                    rules, "session_timeout_minutes"
+                )
                 timeout_minutes = _parse_number_param(
-                    params, "session_timeout_minutes", rules["session_timeout_minutes"], violations, as_int=False
+                    params,
+                    "session_timeout_minutes",
+                    max_timeout_raw,
+                    violations,
+                    as_int=False,
                 )
                 if timeout_minutes is not None:
                     raw_timeout = params["session_timeout_minutes"]
                     timeout_label = _format_numeric_label(raw_timeout, timeout_minutes)
-                    max_timeout = rules["session_timeout_minutes"]
                     if _compare_numeric_threshold(raw_timeout, timeout_minutes, 0) <= 0:
                         violations.append(
                             f"Session timeout ({timeout_label} minutes) "
                             "must be greater than zero."
                         )
+                    elif max_timeout_exact is None:
+                        violations.append(
+                            "Invalid policy catalog session_timeout_minutes value "
+                            f"({_safe_repr(max_timeout_raw)}): "
+                            "must be a finite number."
+                        )
                     elif (
                         _compare_numeric_threshold(
-                            raw_timeout, timeout_minutes, max_timeout
+                            raw_timeout, timeout_minutes, max_timeout_raw
                         )
                         > 0
                     ):
                         violations.append(
                             f"Session timeout ({timeout_label} minutes) "
-                            f"exceeds maximum allowed ({max_timeout} minutes)."
+                            "exceeds maximum allowed "
+                            f"({_safe_repr(max_timeout_raw)} minutes)."
                         )
 
             if "least_privilege_enforced" in params:
@@ -669,15 +720,25 @@ class PolicyActionHandler:
             if not rules.get("allow_public_s3", False) and allow_public_s3 is True:
                 violations.append("Public S3 bucket access is strictly prohibited under infrastructure security policy.")
 
-            tls_version = _parse_number_param(params, "tls_version", 1.0, violations, as_int=False)
+            min_tls_raw = rules.get("min_tls_version")
+            min_tls_exact = _parse_catalog_threshold(rules, "min_tls_version")
+            tls_version = _parse_number_param(
+                params, "tls_version", 1.0, violations, as_int=False
+            )
             if tls_version is not None:
                 raw_tls = params.get("tls_version", 1.0)
-                min_tls = rules["min_tls_version"]
-                if _compare_numeric_threshold(raw_tls, tls_version, min_tls) < 0:
+                if min_tls_exact is None:
+                    violations.append(
+                        "Invalid policy catalog min_tls_version value "
+                        f"({_safe_repr(min_tls_raw)}): must be a finite number."
+                    )
+                elif (
+                    _compare_numeric_threshold(raw_tls, tls_version, min_tls_raw) < 0
+                ):
                     tls_label = _format_numeric_label(raw_tls, tls_version)
                     violations.append(
                         f"TLS version ({tls_label}) does not meet "
-                        f"minimum requirement ({min_tls})."
+                        f"minimum requirement ({_safe_repr(min_tls_raw)})."
                     )
 
             use_vpc_endpoint = _parse_bool_param(params, "use_vpc_endpoint", False, violations)
