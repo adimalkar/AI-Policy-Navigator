@@ -1458,6 +1458,206 @@ class TestPolicyActionHandler(unittest.TestCase):
             res_huge_class["violations"][0],
         )
 
+    def test_corrupted_exception_records_and_scopes_fail_closed(self):
+        self.handler.register_exception(
+            policy_type="DATA_RETENTION",
+            exception_id="EXC-CORRUPT-STATE",
+            justification="Integrity check",
+            approved_by="SecOps",
+        )
+
+        # Truthy non-boolean active flag must not be treated as active.
+        self.handler.active_exceptions["EXC-CORRUPT-STATE"]["active"] = "false"
+        res_bad_active = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False},
+            exception_id="EXC-CORRUPT-STATE",
+        )
+        self.assertFalse(res_bad_active["compliant"])
+        self.assertFalse(res_bad_active["has_exception"])
+        self.assertIn("inactive", res_bad_active["exception_note"].lower())
+
+        # Empty or non-dict corrupted scope must fail closed, not bypass checks.
+        self.handler.active_exceptions["EXC-CORRUPT-STATE"]["active"] = True
+        for bad_scope in ({}, "production", ["dev"]):
+            self.handler.active_exceptions["EXC-CORRUPT-STATE"]["scope"] = bad_scope
+            res_bad_scope = self.handler.evaluate_compliance(
+                "DATA_RETENTION",
+                {"retention_days": 365, "encrypted": False},
+                exception_id="EXC-CORRUPT-STATE",
+            )
+            self.assertFalse(res_bad_scope["compliant"])
+            self.assertFalse(res_bad_scope["has_exception"])
+            self.assertIn("invalid scope", res_bad_scope["exception_note"].lower())
+
+        # Valid unscoped exception (scope=None) still applies.
+        self.handler.active_exceptions["EXC-CORRUPT-STATE"]["scope"] = None
+        res_unscoped = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False},
+            exception_id="EXC-CORRUPT-STATE",
+        )
+        self.assertTrue(res_unscoped["compliant"])
+        self.assertTrue(res_unscoped["has_exception"])
+
+        # Non-dict exception record must fail closed instead of raising AttributeError.
+        self.handler.active_exceptions["EXC-CORRUPT-STATE"] = None  # type: ignore[assignment]
+        res_none_record = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False},
+            exception_id="EXC-CORRUPT-STATE",
+        )
+        self.assertFalse(res_none_record["compliant"])
+        self.assertFalse(res_none_record["has_exception"])
+        self.assertIn("corrupted", res_none_record["exception_note"].lower())
+
+    def test_iso_datetime_utc_overflow_raises_value_error_and_fails_closed(self):
+        for bad_expiry in (
+            "0001-01-01T00:00:00+05:00",
+            "9999-12-31T23:59:59-05:00",
+        ):
+            with self.assertRaises(ValueError):
+                self.handler.register_exception(
+                    policy_type="DATA_RETENTION",
+                    exception_id="EXC-TZ-OVERFLOW",
+                    justification="Boundary timestamp test",
+                    approved_by="SecOps",
+                    expires_at=bad_expiry,
+                )
+
+        self.handler.register_exception(
+            policy_type="DATA_RETENTION",
+            exception_id="EXC-TZ-CORRUPT",
+            justification="Corrupted boundary expiry",
+            approved_by="SecOps",
+            expires_at="2026-12-31T00:00:00Z",
+        )
+        self.handler.active_exceptions["EXC-TZ-CORRUPT"]["expires_at"] = (
+            "0001-01-01T00:00:00+05:00"
+        )
+        res_overflow_expiry = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 365, "encrypted": False},
+            exception_id="EXC-TZ-CORRUPT",
+        )
+        self.assertFalse(res_overflow_expiry["compliant"])
+        self.assertFalse(res_overflow_expiry["has_exception"])
+        self.assertIn(
+            "invalid expiration",
+            res_overflow_expiry["exception_note"].lower(),
+        )
+
+        # Overflowing evaluation_time raises ValueError instead of OverflowError.
+        self.handler.active_exceptions["EXC-TZ-CORRUPT"]["expires_at"] = (
+            "2026-12-31T00:00:00Z"
+        )
+        with self.assertRaises(ValueError):
+            self.handler.evaluate_compliance(
+                "DATA_RETENTION",
+                {"retention_days": 365, "encrypted": False},
+                exception_id="EXC-TZ-CORRUPT",
+                evaluation_time=datetime(
+                    1, 1, 1, tzinfo=timezone(timedelta(hours=5))
+                ),
+            )
+
+    def test_bedrock_non_string_param_type_does_not_abort_event_parsing(self):
+        class _FakeType:
+            def __str__(self) -> str:
+                return "boolean"
+
+        event = {
+            "actionGroup": "PolicyActions",
+            "apiPath": "/evaluate",
+            "httpMethod": "POST",
+            "parameters": [
+                {"name": "policy_type", "type": "string", "value": "DATA_RETENTION"},
+                {"name": "retention_days", "type": "integer", "value": "30"},
+                {"name": "encrypted", "type": 10**5000, "value": "true"},
+            ],
+        }
+        resp = self.handler.handle_bedrock_event(event)
+        self.assertEqual(resp["response"]["httpStatusCode"], 200)
+        body = json.loads(
+            resp["response"]["responseBody"]["application/json"]["body"]
+        )
+        # Raw string "true" is still parsed by policy validation without crashing.
+        self.assertTrue(body["compliant"])
+        self.assertEqual(body["status"], "APPROVED")
+
+        # Non-string param_type must not invoke __str__ to trigger coercion.
+        self.assertEqual(
+            policy_module._coerce_bedrock_value("true", _FakeType()),
+            "true",
+        )
+        self.assertEqual(policy_module._coerce_bedrock_value("123", 123), "123")
+
+    def test_corrupted_catalog_numeric_thresholds_fail_closed(self):
+        # DATA_RETENTION max_days: invalid values and missing key fail closed.
+        for bad_max in (None, float("nan"), float("inf"), True, "bad"):
+            self.handler.policy_catalog["DATA_RETENTION"]["max_days"] = bad_max
+            res = self.handler.evaluate_compliance(
+                "DATA_RETENTION",
+                {"retention_days": 30, "encrypted": True},
+            )
+            self.assertFalse(res["compliant"])
+            self.assertEqual(res["status"], "REJECTED")
+            self.assertEqual(len(res["violations"]), 1)
+            self.assertIn("max_days", res["violations"][0])
+
+        del self.handler.policy_catalog["DATA_RETENTION"]["max_days"]
+        res_missing = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 30, "encrypted": True},
+        )
+        self.assertFalse(res_missing["compliant"])
+        self.assertIn("max_days", res_missing["violations"][0])
+
+        # ACCESS_CONTROL session_timeout_minutes: invalid values fail closed.
+        for bad_timeout in (None, float("nan"), float("inf"), False, "bad"):
+            self.handler.policy_catalog["ACCESS_CONTROL"][
+                "session_timeout_minutes"
+            ] = bad_timeout
+            res = self.handler.evaluate_compliance(
+                "ACCESS_CONTROL",
+                {"mfa_enabled": True, "session_timeout_minutes": 10},
+            )
+            self.assertFalse(res["compliant"])
+            self.assertEqual(res["status"], "REJECTED")
+            self.assertEqual(len(res["violations"]), 1)
+            self.assertIn("session_timeout_minutes", res["violations"][0])
+
+        # INFRASTRUCTURE_SECURITY min_tls_version: invalid values fail closed.
+        for bad_tls in (None, float("nan"), float("inf"), True, "bad"):
+            self.handler.policy_catalog["INFRASTRUCTURE_SECURITY"][
+                "min_tls_version"
+            ] = bad_tls
+            res = self.handler.evaluate_compliance(
+                "INFRASTRUCTURE_SECURITY",
+                {
+                    "allow_public_s3": False,
+                    "tls_version": 1.3,
+                    "use_vpc_endpoint": True,
+                },
+            )
+            self.assertFalse(res["compliant"])
+            self.assertEqual(res["status"], "REJECTED")
+            self.assertEqual(len(res["violations"]), 1)
+            self.assertIn("min_tls_version", res["violations"][0])
+
+        # Oversized retention_days still fails closed cleanly against a valid max_days.
+        self.handler.policy_catalog["DATA_RETENTION"]["max_days"] = 90
+        res_huge_days = self.handler.evaluate_compliance(
+            "DATA_RETENTION",
+            {"retention_days": 10**5000, "encrypted": True},
+        )
+        self.assertFalse(res_huge_days["compliant"])
+        self.assertEqual(len(res_huge_days["violations"]), 1)
+        self.assertIn(
+            "exceeding string conversion limit",
+            res_huge_days["violations"][0],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
