@@ -127,6 +127,8 @@ def _parse_number_param(
 
 def _normalize_utc_datetime(dt: datetime) -> datetime:
     """Normalize naive or offset-aware datetimes to UTC."""
+    if not isinstance(dt, datetime):
+        raise ValueError("Timestamp must be a datetime instance.")
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     try:
@@ -201,6 +203,21 @@ def _parse_catalog_threshold(rules: Dict[str, Any], key: str) -> Optional[Decima
         return _parse_exact_decimal(rules[key])
     except ValueError:
         return None
+
+
+def _parse_catalog_bool(
+    rules: Dict[str, Any],
+    key: str,
+    violations: List[str],
+) -> Optional[bool]:
+    """Validate a boolean policy catalog flag, failing closed when invalid."""
+    if key in rules and isinstance(rules[key], bool):
+        return rules[key]
+    violations.append(
+        f"Invalid policy catalog {key} value "
+        f"({_safe_repr(rules.get(key))}): must be a boolean."
+    )
+    return None
 
 
 def _compare_numeric_threshold(
@@ -455,6 +472,10 @@ class PolicyActionHandler:
             raise ValueError(f"Unknown exception_id: {exc_id}")
 
         record = self.active_exceptions[exc_id]
+        if not isinstance(record, dict):
+            raise ValueError(
+                f"Exception {exc_id} record is corrupted and cannot be revoked."
+            )
         record["active"] = False
         record["revoked_at"] = datetime.now(timezone.utc).isoformat()
         if isinstance(revoked_by, str) and revoked_by.strip():
@@ -559,6 +580,18 @@ class PolicyActionHandler:
 
         params = parameters
         rules = self.policy_catalog[policy_key]
+        if not isinstance(rules, dict):
+            return {
+                "compliant": False,
+                "policy_type": policy_type,
+                "violations": [
+                    f"Invalid policy catalog configuration for {policy_key}: "
+                    "must be a dictionary."
+                ],
+                "status": "REJECTED",
+                "has_exception": False,
+                "exception_note": None,
+            }
         violations: List[str] = []
 
         if policy_key == "DATA_RETENTION":
@@ -586,7 +619,10 @@ class PolicyActionHandler:
                     )
 
             encrypted = _parse_bool_param(params, "encrypted", False, violations)
-            if rules.get("encryption_required", True) and encrypted is False:
+            encryption_required = _parse_catalog_bool(
+                rules, "encryption_required", violations
+            )
+            if encryption_required is True and encrypted is False:
                 violations.append("Data encryption at rest is mandatory under enterprise retention policy.")
 
             if "classification" in params:
@@ -616,7 +652,8 @@ class PolicyActionHandler:
 
         elif policy_key == "ACCESS_CONTROL":
             mfa_enabled = _parse_bool_param(params, "mfa_enabled", False, violations)
-            if rules.get("mfa_mandatory", True) and mfa_enabled is False:
+            mfa_mandatory = _parse_catalog_bool(rules, "mfa_mandatory", violations)
+            if mfa_mandatory is True and mfa_enabled is False:
                 violations.append("Multi-Factor Authentication (MFA) must be enabled.")
 
             if "session_timeout_minutes" in params:
@@ -659,7 +696,10 @@ class PolicyActionHandler:
 
             if "least_privilege_enforced" in params:
                 least_privilege = _parse_bool_param(params, "least_privilege_enforced", True, violations)
-                if rules.get("least_privilege_enforced", True) and least_privilege is False:
+                least_privilege_required = _parse_catalog_bool(
+                    rules, "least_privilege_enforced", violations
+                )
+                if least_privilege_required is True and least_privilege is False:
                     violations.append("Least privilege access control must be enforced.")
 
         elif policy_key == "AI_MODEL_USAGE":
@@ -709,7 +749,10 @@ class PolicyActionHandler:
             pii_filtering = _parse_bool_param(
                 params, "pii_filtering_enabled", False, violations
             )
-            if rules.get("require_pii_filtering", True) and pii_filtering is False:
+            require_pii_filtering = _parse_catalog_bool(
+                rules, "require_pii_filtering", violations
+            )
+            if require_pii_filtering is True and pii_filtering is False:
                 violations.append(
                     "PII filtering guardrails must be enabled "
                     "for all Generative AI usage."
@@ -717,7 +760,10 @@ class PolicyActionHandler:
 
         elif policy_key == "INFRASTRUCTURE_SECURITY":
             allow_public_s3 = _parse_bool_param(params, "allow_public_s3", True, violations)
-            if not rules.get("allow_public_s3", False) and allow_public_s3 is True:
+            catalog_allow_public_s3 = _parse_catalog_bool(
+                rules, "allow_public_s3", violations
+            )
+            if catalog_allow_public_s3 is False and allow_public_s3 is True:
                 violations.append("Public S3 bucket access is strictly prohibited under infrastructure security policy.")
 
             min_tls_raw = rules.get("min_tls_version")
@@ -742,7 +788,10 @@ class PolicyActionHandler:
                     )
 
             use_vpc_endpoint = _parse_bool_param(params, "use_vpc_endpoint", False, violations)
-            if rules["require_vpc_endpoints"] and use_vpc_endpoint is False:
+            require_vpc_endpoints = _parse_catalog_bool(
+                rules, "require_vpc_endpoints", violations
+            )
+            if require_vpc_endpoints is True and use_vpc_endpoint is False:
                 violations.append("VPC endpoints are required for private internal AWS communications.")
 
         has_active_exception, exception_note = self._evaluate_exception(
