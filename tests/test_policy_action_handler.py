@@ -1658,6 +1658,129 @@ class TestPolicyActionHandler(unittest.TestCase):
             res_huge_days["violations"][0],
         )
 
+    def test_corrupted_or_missing_catalog_boolean_flags_fail_closed(self):
+        cases = [
+            (
+                "DATA_RETENTION",
+                "encryption_required",
+                {"retention_days": 30, "encrypted": True},
+                False,
+            ),
+            (
+                "ACCESS_CONTROL",
+                "mfa_mandatory",
+                {"mfa_enabled": True},
+                False,
+            ),
+            (
+                "ACCESS_CONTROL",
+                "least_privilege_enforced",
+                {"mfa_enabled": True, "least_privilege_enforced": True},
+                False,
+            ),
+            (
+                "AI_MODEL_USAGE",
+                "require_pii_filtering",
+                {
+                    "model_id": "anthropic.claude-3-sonnet-20240229-v1:0",
+                    "pii_filtering_enabled": True,
+                },
+                False,
+            ),
+            (
+                "INFRASTRUCTURE_SECURITY",
+                "allow_public_s3",
+                {
+                    "allow_public_s3": True,
+                    "tls_version": 1.3,
+                    "use_vpc_endpoint": True,
+                },
+                True,
+            ),
+            (
+                "INFRASTRUCTURE_SECURITY",
+                "require_vpc_endpoints",
+                {
+                    "allow_public_s3": False,
+                    "tls_version": 1.3,
+                    "use_vpc_endpoint": True,
+                },
+                False,
+            ),
+        ]
+
+        for policy, flag, params, relaxing_bool in cases:
+            handler = PolicyActionHandler()
+            for bad_value in (None, "false", "true", 0, 1, 10**5000):
+                handler.policy_catalog[policy][flag] = bad_value
+                res = handler.evaluate_compliance(policy, params)
+                label = policy_module._safe_repr(bad_value)
+                self.assertFalse(res["compliant"], f"{policy}.{flag}={label}")
+                self.assertEqual(res["status"], "REJECTED")
+                self.assertTrue(
+                    any(flag in v for v in res["violations"]),
+                    f"Expected {flag} in {res['violations']}",
+                )
+
+            # Missing flag must fail closed cleanly (no KeyError on
+            # require_vpc_endpoints and no silent bypass on other flags).
+            del handler.policy_catalog[policy][flag]
+            res_missing = handler.evaluate_compliance(policy, params)
+            self.assertFalse(res_missing["compliant"], f"missing {policy}.{flag}")
+            self.assertTrue(any(flag in v for v in res_missing["violations"]))
+
+            # Explicit valid boolean override continues to work.
+            handler.policy_catalog[policy][flag] = relaxing_bool
+            relaxed_params = dict(params)
+            if flag == "encryption_required":
+                relaxed_params["encrypted"] = False
+            elif flag == "mfa_mandatory":
+                relaxed_params["mfa_enabled"] = False
+            elif flag == "least_privilege_enforced":
+                relaxed_params["least_privilege_enforced"] = False
+            elif flag == "require_pii_filtering":
+                relaxed_params["pii_filtering_enabled"] = False
+            elif flag == "require_vpc_endpoints":
+                relaxed_params["use_vpc_endpoint"] = False
+            res_relaxed = handler.evaluate_compliance(policy, relaxed_params)
+            self.assertTrue(res_relaxed["compliant"], f"relaxed {policy}.{flag}")
+
+    def test_non_dict_catalog_entry_fails_closed(self):
+        for bad_entry in (None, "invalid", ["rule"]):
+            self.handler.policy_catalog["DATA_RETENTION"] = bad_entry  # type: ignore[assignment]
+            res = self.handler.evaluate_compliance(
+                "DATA_RETENTION",
+                {"retention_days": 30, "encrypted": True},
+            )
+            self.assertFalse(res["compliant"])
+            self.assertEqual(res["status"], "REJECTED")
+            self.assertFalse(res["has_exception"])
+            self.assertEqual(len(res["violations"]), 1)
+            self.assertIn("dictionary", res["violations"][0].lower())
+
+    def test_revoke_corrupted_exception_and_non_datetime_eval_time_raise_value_error(
+        self,
+    ):
+        self.handler.register_exception(
+            policy_type="DATA_RETENTION",
+            exception_id="EXC-REVOKE-CORRUPT",
+            justification="Integrity check",
+            approved_by="SecOps",
+            expires_at="2027-01-01T00:00:00Z",
+        )
+        for bad_eval_time in ("2026-01-01T00:00:00Z", datetime(2026, 1, 1).date(), 123):
+            with self.assertRaisesRegex(ValueError, "datetime"):
+                self.handler.evaluate_compliance(
+                    "DATA_RETENTION",
+                    {"retention_days": 180, "encrypted": False},
+                    exception_id="EXC-REVOKE-CORRUPT",
+                    evaluation_time=bad_eval_time,  # type: ignore[arg-type]
+                )
+
+        self.handler.active_exceptions["EXC-REVOKE-CORRUPT"] = None  # type: ignore[assignment]
+        with self.assertRaisesRegex(ValueError, "corrupted"):
+            self.handler.revoke_exception("EXC-REVOKE-CORRUPT")
+
 
 if __name__ == "__main__":
     unittest.main()
